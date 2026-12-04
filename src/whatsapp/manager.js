@@ -136,7 +136,7 @@ export class WhatsAppManager extends EventEmitter {
         browser: defaultBrowser(),
         markOnlineOnConnect: false, // garde les notifications sur ton téléphone
         syncFullHistory: false,
-        shouldSyncHistoryMessage: () => false, // économise la mémoire (Render gratuit = 512 Mo)
+        shouldSyncHistoryMessage: () => false, // économise la mémoire (plus léger sur les petits serveurs)
         generateHighQualityLinkPreview: false,
         connectTimeoutMs: 60_000,
         defaultQueryTimeoutMs: 60_000,
@@ -238,7 +238,7 @@ export class WhatsAppManager extends EventEmitter {
       this.replacedCount++
       if (this.replacedCount >= 3) {
         this.lastError =
-          'Session ouverte ailleurs : une autre instance du bot utilise ce SESSION_ID (ex : en local et sur Render en même temps). Arrête l\'autre puis redémarre ce service.'
+          'Session ouverte ailleurs : une autre instance du bot utilise ce SESSION_ID (ex : en local et sur GitHub Actions en même temps). Arrête l\'autre puis redémarre ce service.'
         this.log.error(this.lastError)
         this.setStatus('replaced')
         return

@@ -378,7 +378,7 @@ export function createCommands(bot) {
   }
 
   async function test({ arg, say }) {
-    if (!ai.client.configured) return say("❌ NVIDIA_API_KEY manquante : ajoute ta clé dans les variables d'environnement de Render.")
+    if (!ai.client.configured) return say("❌ NVIDIA_API_KEY manquante : ajoute ta clé dans les secrets GitHub de ton dépôt (Settings → Secrets and variables → Actions).")
     const q = String(arg || '').trim()
     await say(`🧪 Test de *${settings.get('model')}*…`)
     const t0 = Date.now()
@@ -432,7 +432,7 @@ export function createCommands(bot) {
     const self = wa.selfJid()
     if (!id || !self) return say('❌ Aucune session active.')
     await wa.send(self, {
-      text: '🔑 *Ton SESSION_ID* — garde-le secret, il donne accès à ton WhatsApp.\nColle-le dans la variable *SESSION_ID* de ton service Render (message suivant) :',
+      text: '🔑 *Ton SESSION_ID* — garde-le secret, il donne accès à ton WhatsApp.\nColle-le dans le secret *SESSION_ID* de ton dépôt GitHub (message suivant) :',
     })
     await wa.send(self, { text: id })
     if (!t.self && !settings.get('discreet')) return say("🔑 Je t'ai envoyé ton SESSION_ID dans ta discussion perso (« Moi »).")

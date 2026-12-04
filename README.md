@@ -1,13 +1,13 @@
 # 🤖 Bot WhatsApp IA (NVIDIA)
 
 Un bot WhatsApp **100 % en français**, propulsé par les modèles IA de **NVIDIA** (Nemotron 3 Nano Omni 30B par défaut, et tous les autres modèles du catalogue NVIDIA).
-Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à un **SESSION_ID** généré en une minute sur le **[site d'appairage public](https://whatsapp-ai-bot-tenm.onrender.com)**.
+Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à un **SESSION_ID** généré en une minute sur le **[site d'appairage public](https://chevalier577pro.github.io/whatsapp-pairing-site)**.
 
-**Chacun héberge son propre bot** (Render gratuit, ta propre clé NVIDIA) : ce dépôt ne contient que le bot, pas le site. L'appairage se fait uniquement sur le site ci-dessus.
+**Chacun héberge son propre bot** (GitHub Actions gratuit, ta propre clé NVIDIA) : ce dépôt ne contient que le bot, pas le site. L'appairage se fait uniquement sur le site ci-dessus.
 
 ## ✨ Fonctionnalités
 
-- 🔑 **SESSION_ID** : généré sur le [site d'appairage](https://whatsapp-ai-bot-tenm.onrender.com) (code à 8 caractères ou QR code, captcha anti-robot). Le bot se reconnecte tout seul après chaque redémarrage.
+- 🔑 **SESSION_ID** : généré sur le [site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site) (code à 8 caractères ou QR code, captcha anti-robot). Le bot se reconnecte tout seul après chaque redémarrage.
 - 🤖 **`.ai`** : un assistant IA répond aux messages de la discussion où tu l'actives.
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
@@ -23,7 +23,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🕶️ **Mode discret** : tes commandes sont effacées et les réponses arrivent dans ta discussion « Moi ».
 - 👥 **Groupes** : réponse à tous les messages ou seulement quand on te mentionne.
 - 🧩 Mémoire par discussion (**500 messages retenus par défaut**), personnalité, consignes perso, température, délai de réponse, signature…
-- ☁️ **Prêt pour GitHub + Render** (`render.yaml` inclus) : fonctionne **sans base de données** (MongoDB en option).
+- ☁️ **Tourne sur GitHub Actions** (`.github/workflows/bot.yml` inclus, 24 h/24 avec relais automatique) : fonctionne **sans base de données** (MongoDB en option).
 
 ## 🚀 Installation gratuite en 5 étapes
 
@@ -32,7 +32,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 2. Ouvre un modèle (ex. _Nemotron 3 Nano Omni_) → **Get API Key** → copie la clé (`nvapi-…`).
 
 ### 2. Ton SESSION_ID
-1. Ouvre le **[site d'appairage](https://whatsapp-ai-bot-tenm.onrender.com)**.
+1. Ouvre le **[site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site)**.
 2. Entre ton numéro au **format international**, sans le 0 ni le + (ex. `33612345678`), puis valide le captcha.
 3. Clique sur **Obtenir mon code**.
 4. Sur ton téléphone : **WhatsApp → Réglages → Appareils connectés → Connecter un appareil → Connecter avec un numéro de téléphone**, saisis le code.
@@ -45,30 +45,42 @@ git clone https://github.com/Chevalier577pro/WhatsApp-ai-bot.git
 cd WhatsApp-ai-bot
 ```
 
-### 4. Déployer sur Render
-1. render.com : **New → Blueprint**, choisis ton dépôt.
-2. Render lit `render.yaml` et demande les variables ci-dessous.
-3. **Apply** → déploiement (2 à 4 minutes).
+### 4. Déployer sur GitHub Actions
+> ⚠️ Ton dépôt doit être **public** : les minutes GitHub Actions sont illimitées pour les dépôts publics (en privé : 2 000 min/mois, insuffisant pour 24 h/24). Tes secrets restent invisibles.
 
-| Variable | Quoi mettre |
+1. Dans ton dépôt : **Settings → Secrets and variables → Actions → New repository secret**, un secret par ligne :
+
+| Secret | Quoi mettre |
 | --- | --- |
 | `NVIDIA_API_KEY` | ta clé NVIDIA (**obligatoire**) |
 | `SESSION_ID` | le SESSION_ID copié sur le site (**obligatoire**) |
 | `OWNER_NAME` | ton prénom (utile pour `.meai`) |
 | `BOT_NAME` | le nom de l'assistant (défaut « Nova ») |
+| `MONGODB_URI` | (facultatif, conseillé) base MongoDB, voir plus bas |
+
+   Les autres réglages (`PREFIX`, `TIME_ZONE`, `NVIDIA_MODEL`, `LOG_LEVEL`…, voir tableau plus bas) se mettent au choix en *Secret* ou en *Variable*.
+2. Onglet **Actions** → active les workflows si GitHub le propose → **« Bot WhatsApp (24h/24) »** → **Run workflow**.
+3. Ouvre le run : les logs affichent « WhatsApp connecté ✅ » au bout d'1 à 2 minutes.
+
+**Comment ça tient 24 h/24 ?** Un job est limité à 6 h : `scripts/actions-host.mjs` fait tourner le bot ~5 h 45, puis lance un nouveau run (`workflow_dispatch`) qui **attend la fin de l'ancien** avant de se connecter (jamais deux instances avec le même SESSION_ID) → coupure d'environ 30 s toutes les ~6 h. Un **cron toutes les 30 min** relance la chaîne si elle s'est interrompue, et ne fait rien si le bot tourne déjà. Le bot est aussi relancé automatiquement s'il plante.
+
+**Arrêter le bot** : crée la variable `HOST_ENABLED` = `false` (Settings → Secrets and variables → Actions → *Variables*), puis annule le run en cours (onglet Actions → *Cancel workflow*). Pour le relancer : supprime la variable (ou mets `true`) et **Run workflow**.
+
+**Changer un secret / mettre à jour le code** : le nouveau réglage est pris en compte au prochain run. Pour l'appliquer tout de suite : annule le run en cours puis **Run workflow**.
 
 ### 5. C'est parti ✅
 Le bot se connecte tout seul. Envoie **`.ai`** dans « Moi » pour ton IA privée, ou **`.menu`** pour tout régler.
 
 ### 💾 Base de données (facultatif, conseillé)
 Le bot fonctionne **sans base de données** : la session WhatsApp revient toute seule grâce à `SESSION_ID`.
-Sur l'offre gratuite de Render, le disque est **effacé à chaque redémarrage** (redéploiement, mise à jour du code…) : les réglages, les discussions actives (`.ai`, `.meai`, `.aai`) et la mémoire repartent alors à zéro. Pour tout garder, ajoute une base MongoDB gratuite :
+Sur GitHub Actions, le disque est **effacé à chaque run** (toutes les ~6 h, ou à chaque relance) : les réglages, les discussions actives (`.ai`, `.meai`, `.aai`) et la mémoire repartent alors à zéro. Pour tout garder, ajoute une base MongoDB gratuite :
 
 1. Crée un cluster gratuit **M0** sur [MongoDB Atlas](https://www.mongodb.com/cloud/atlas).
 2. **Database Access** : crée un utilisateur et un mot de passe.
-3. **Network Access** : ajoute `0.0.0.0/0` (Render n'a pas d'adresse IP fixe).
+3. **Network Access** : ajoute `0.0.0.0/0` (les serveurs GitHub Actions n'ont pas d'adresse IP fixe).
 4. **Connect → Drivers** : copie l'adresse `mongodb+srv://…` en remplaçant `<db_password>` par ton mot de passe.
-5. Sur Render : **Environment → Add Environment Variable** → `MONGODB_URI` = cette adresse.
+5. Sur GitHub : **Settings → Secrets and variables → Actions → New repository secret** → `MONGODB_URI` = cette adresse.
+6. Bonus : le bot écrit un signal de vie dans MongoDB (collection `heartbeat`) que la page `/admin` du site d'appairage affiche (« Connecté ✅ »).
 
 
 ## 💬 Utilisation
@@ -178,13 +190,13 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 - **0** annule ; un message normal ferme le choix. Les téléchargements passent un par un (file d'attente).
 - Limites (modifiables) : 30 min pour `.song`, 15 min pour `.video`, 100 Mo par fichier. Au-delà de 64 Mo, l'audio ou la vidéo part en fichier.
 - En mode discret, la miniature et le fichier arrivent dans « Moi ».
-- Rien à installer : **yt-dlp** est téléchargé pendant `npm install` (dossier `bin/`, mis à jour tout seul chaque jour) et **ffmpeg** vient du paquet `ffmpeg-static`. Le premier déploiement sur Render est donc un peu plus long.
+- Rien à installer : **yt-dlp** est téléchargé pendant `npm install` (dossier `bin/`, mis à jour tout seul chaque jour) et **ffmpeg** vient du paquet `ffmpeg-static`. Chaque run GitHub Actions le télécharge donc au démarrage (quelques secondes de plus).
 
-**Si YouTube bloque le serveur** (« confirme que tu n'es pas un robot »), ce qui arrive souvent avec les serveurs d'hébergeurs comme Render :
+**Si YouTube bloque le serveur** (« confirme que tu n'es pas un robot »), ce qui arrive souvent avec les serveurs d'hébergeurs (dont GitHub Actions) :
 
 1. Sur ton ordinateur, connecte-toi à YouTube (de préférence avec un compte secondaire) et exporte les cookies au format `cookies.txt` (par exemple avec l'extension « Get cookies.txt LOCALLY »).
-2. Sur Render → ton service → **Environment** → **Secret Files** : ajoute un fichier nommé `cookies.txt` avec ce contenu. (Autre solution : colle le contenu, brut ou encodé en base64, dans la variable `YT_COOKIES`.)
-3. Redéploie : `.statut` affiche « cookies YouTube ✅ ».
+2. Sur GitHub → **Settings → Secrets and variables → Actions** → crée le secret `YT_COOKIES` et colle-y le contenu du fichier (brut ou encodé en base64).
+3. Relance le workflow (annule le run en cours puis *Run workflow*) : `.statut` affiche « cookies YouTube ✅ ».
 
 ⚠️ Ne mets jamais `cookies.txt` sur GitHub (il est dans `.gitignore`) : il donne accès à ton compte YouTube.
 
@@ -194,7 +206,7 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 |---|---|---|
 | `NVIDIA_API_KEY` | Clé API NVIDIA (**obligatoire**) | — |
 | `SESSION_ID` | Session WhatsApp (générée sur le site d'appairage, **obligatoire**) | — |
-| `PAIRING_SITE_URL` | Site d'appairage (le bot y redirige ses visiteurs) | `https://whatsapp-ai-bot-tenm.onrender.com` |
+| `PAIRING_SITE_URL` | Site d'appairage (le bot y redirige ses visiteurs) | `https://chevalier577pro.github.io/whatsapp-pairing-site` |
 | `MONGODB_URI` | Facultatif : base MongoDB pour garder réglages et mémoire | — |
 | `MONGODB_DB` | Nom de la base MongoDB | `whatsapp_ai_bot` |
 | `NVIDIA_MODEL` | Modèle utilisé au départ | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` |
@@ -206,9 +218,9 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 | `TIME_ZONE` | Fuseau horaire | `Europe/Paris` |
 | `LOG_LEVEL` | Niveau de logs (`info`, `debug`…) | `info` |
 | `DATA_DIR` | Dossier des données sans MongoDB | `./data` |
-| `PORT` | Port de la sonde de vie (fourni par Render) | `3000` |
+| `PORT` | Port local de la sonde de vie (non exposée sur GitHub Actions) | `3000` |
 | `YT_COOKIES` | `.song`/`.video` : cookies YouTube (contenu de cookies.txt, brut ou base64) si YouTube bloque le serveur | — |
-| `YT_COOKIES_FILE` | Chemin d'un fichier cookies.txt (le Secret File Render `cookies.txt` est lu tout seul) | — |
+| `YT_COOKIES_FILE` | Chemin d'un fichier cookies.txt (sur un serveur à toi ; sur GitHub Actions utilise le secret `YT_COOKIES`) | — |
 | `SONG_MAX_MINUTES` · `VIDEO_MAX_MINUTES` | Durée max pour `.song` · `.video` | `30` · `15` |
 | `VIDEO_MAX_HEIGHT` | Hauteur max des vidéos | `480` |
 | `MEDIA_MAX_MB` | Taille max d'un fichier envoyé | `100` |
@@ -226,29 +238,28 @@ cp .env.example .env   # puis remplis NVIDIA_API_KEY et SESSION_ID (généré su
 npm start
 ```
 
-Sans MongoDB, les données sont enregistrées dans le dossier `data/`. ⚠️ Le même SESSION_ID ne peut tourner qu'à un seul endroit (Render ou ton PC, pas les deux).
+Sans MongoDB, les données sont enregistrées dans le dossier `data/`. ⚠️ Le même SESSION_ID ne peut tourner qu'à un seul endroit (GitHub Actions ou ton PC, pas les deux).
 Les tests hors ligne se lancent avec `npm test`.
 
-## 😴 Garder le bot éveillé (Render gratuit)
+## 😴 Garder le bot éveillé (GitHub Actions)
 
-Le service gratuit de Render s'endort après 15 minutes sans visite. Le bot se rend visite tout seul toutes les 10 minutes pour rester éveillé.
-Pour plus de sûreté, crée une sonde gratuite sur [UptimeRobot](https://uptimerobot.com) : type **HTTP(s)**, adresse `https://ton-bot.onrender.com/health`, toutes les 5 minutes.
-L'offre gratuite donne 750 heures par mois, assez pour un service allumé 24 h/24.
+Rien à faire : le workflow relance le bot tout seul (relais toutes les ~6 h + contrôle toutes les 30 min), aucune sonde UptimeRobot nécessaire.
+Si le bot semble arrêté : onglet **Actions** → vérifie qu'un run « Héberger le bot » est en cours, sinon **Run workflow**. (GitHub désactive les workflows planifiés après 60 jours sans aucune activité sur le dépôt : fais un commit ou clique *Enable* si ça arrive.)
 
 ## 🛠️ Dépannage
 
 | Problème | Solution |
 |---|---|
 | « Code incorrect » sur le site d'appairage | Le code expire vite : redemande un code et saisis-le tout de suite. Vérifie le numéro (indicatif, sans 0 ni +). |
-| Statut « Déconnecté » | L'appareil a été retiré dans WhatsApp : refais l'appairage sur le site puis remplace `SESSION_ID` sur Render. |
+| Statut « Déconnecté » | L'appareil a été retiré dans WhatsApp : refais l'appairage sur le site puis remplace le secret `SESSION_ID` sur GitHub et relance le workflow. |
 | Statut « Ouvert ailleurs » | Le même SESSION_ID tourne à deux endroits (autre service, ton PC…) : n'en garde qu'un seul. |
 | L'IA ne répond pas | Vérifie `NVIDIA_API_KEY`, puis teste avec `.test` (option 9 du menu). Les erreurs arrivent dans ta discussion « Moi ». |
 | « Active d'abord .ai ou .meai » | `.aai` a besoin que `.ai` ou `.meai` soit déjà actif dans la discussion. |
 | Modèle indisponible (erreur 404) | Choisis-en un autre avec `.models` (option 6 du menu). |
 | Erreur 429 | Trop de requêtes pour ta clé NVIDIA : patiente un peu ou augmente le délai (`.delai`). |
-| Réglages perdus après un redémarrage | Normal sans base de données : le disque gratuit de Render est effacé à chaque redémarrage. Réactive `.ai` / `.meai` / `.aai`, ou ajoute `MONGODB_URI` pour tout garder. |
+| Réglages perdus après un redémarrage | Normal sans base de données : le disque de GitHub Actions est effacé à chaque run (~6 h). Réactive `.ai` / `.meai` / `.aai`, ou ajoute `MONGODB_URI` pour tout garder. |
 | `.song`/`.video` : « YouTube bloque le serveur » | Ajoute tes cookies YouTube (voir « Musique et vidéos »). |
-| `.song`/`.video` : « Aucun format » ou erreur 403 | yt-dlp se met à jour tout seul chaque jour ; redéploie sur Render pour forcer la dernière version. |
+| `.song`/`.video` : « Aucun format » ou erreur 403 | yt-dlp se met à jour tout seul chaque jour ; relance le workflow (annule le run puis *Run workflow*) pour forcer la dernière version. |
 | Fichier trop lourd ou trop long | Augmente `MEDIA_MAX_MB`, `SONG_MAX_MINUTES` ou `VIDEO_MAX_MINUTES`. |
 
 ## 📁 Structure du projet
@@ -258,6 +269,7 @@ src/
 ├── index.js       démarrage du bot
 ├── config.js      variables d'environnement
 ├── health.js      sonde de vie /health (+ redirection vers le site d'appairage)
+├── heartbeat.js   signal de vie MongoDB (affiché dans /admin du site d'appairage)
 ├── whatsapp/      connexion WhatsApp (Baileys)
 ├── bot/           messages, commandes, menu, mémoire
 ├── ai/            client NVIDIA et construction des prompts

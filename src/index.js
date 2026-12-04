@@ -9,8 +9,7 @@ import { AIEngine } from './ai/engine.js'
 import { Bot } from './bot/handler.js'
 import { createHealthServer } from './health.js'
 import { MediaService } from './media/youtube.js'
-
-const KEEP_ALIVE_MS = 10 * 60_000
+import { startHeartbeat } from './heartbeat.js'
 
 async function main() {
   logger.info('🚀 Démarrage du bot WhatsApp IA…')
@@ -22,8 +21,8 @@ async function main() {
     log: logger,
   })
   logger.info(`💾 Stockage : ${kv.kind === 'mongodb' ? 'MongoDB' : 'fichier local'}`)
-  if (kv.kind !== 'mongodb' && process.env.RENDER) {
-    logger.info('Sans base de données : réglages, discussions actives et mémoire repartent à zéro à chaque redémarrage sur Render. La session WhatsApp revient grâce à SESSION_ID.')
+  if (kv.kind !== 'mongodb' && process.env.GITHUB_ACTIONS) {
+    logger.info('Sans base de données : réglages, discussions actives et mémoire repartent à zéro à chaque run GitHub Actions (~6 h). La session WhatsApp revient grâce au secret SESSION_ID. Ajoute le secret MONGODB_URI pour tout conserver.')
   }
 
   const settings = new Settings(kv)
@@ -54,14 +53,11 @@ async function main() {
   if (wa.hasSession()) {
     wa.start().catch((err) => logger.error({ err: err?.message }, 'Connexion WhatsApp impossible'))
   } else {
-    logger.info(`📱 Aucune session WhatsApp : génère ton SESSION_ID sur ${config.pairingSiteUrl} puis colle-le dans la variable SESSION_ID.`)
+    logger.info(`📱 Aucune session WhatsApp : génère ton SESSION_ID sur ${config.pairingSiteUrl} puis colle-le dans la secret SESSION_ID de ton dépôt GitHub.`)
   }
 
-  // Garde le service gratuit de Render éveillé (il s'endort après 15 min sans visite)
-  if (config.externalUrl) {
-    const ping = () => fetch(new URL('/health', config.externalUrl), { signal: AbortSignal.timeout(15_000) }).catch(() => {})
-    setInterval(ping, KEEP_ALIVE_MS).unref()
-  }
+  // Signal de vie dans MongoDB (lu par la page /admin du site d'appairage) : pas d'URL publique sur GitHub Actions
+  const heartbeat = startHeartbeat({ wa, config, log: logger })
 
   let stopping = false
   const shutdown = async (signal) => {
@@ -73,6 +69,9 @@ async function main() {
       wa.stop()
     } catch {}
     server.close()
+    try {
+      await heartbeat.stop()
+    } catch {}
     try {
       await kv.flush()
     } catch {}

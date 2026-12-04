@@ -3,7 +3,7 @@ import path from 'node:path'
 
 /**
  * Mini chargeur de fichier .env (pas besoin de dépendance).
- * Ne remplace jamais une variable déjà définie (ex : variables Render).
+ * Ne remplace jamais une variable déjà définie (ex : secrets GitHub Actions).
  */
 function loadDotEnv(file = path.resolve(process.cwd(), '.env')) {
   if (!fs.existsSync(file)) return
@@ -60,11 +60,8 @@ export const config = Object.freeze({
   mongoDb: env('MONGODB_DB', 'whatsapp_ai_bot'),
   dataDir: path.resolve(env('DATA_DIR', './data')),
 
-  // Render définit automatiquement RENDER_EXTERNAL_URL (ex : https://mon-bot.onrender.com)
-  externalUrl: env('RENDER_EXTERNAL_URL', env('PUBLIC_URL')).replace(/\/+$/, ''),
-
   // Site d'appairage public (génère les SESSION_ID). Le bot n'héberge aucun site.
-  pairingSiteUrl: env('PAIRING_SITE_URL', 'https://whatsapp-ai-bot-tenm.onrender.com').replace(/\/+$/, ''),
+  pairingSiteUrl: env('PAIRING_SITE_URL', 'https://chevalier577pro.github.io/whatsapp-pairing-site').replace(/\/+$/, ''),
 
   // .song / .video (tout est facultatif)
   media: Object.freeze({

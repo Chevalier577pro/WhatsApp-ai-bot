@@ -196,7 +196,7 @@ export class Bot {
       `✅ *${name} est connecté à ton WhatsApp !*`,
       '',
       'Le message suivant contient ton *SESSION_ID*. Garde-le secret : il donne accès à ton compte.',
-      '👉 Colle-le dans la variable *SESSION_ID* de ton service Render pour que le bot se reconnecte tout seul après chaque redémarrage.',
+      '👉 Colle-le dans le secret *SESSION_ID* de ton dépôt GitHub (Settings → Secrets and variables → Actions) pour que le bot se reconnecte tout seul après chaque redémarrage.',
       '',
       `Tape *${this.prefix}help* ici pour voir toutes les commandes (ou *${this.prefix}menu* pour le menu numéroté).`,
     ].join('\n')
