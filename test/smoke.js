@@ -17,6 +17,7 @@ import { cleanOutput, NvidiaClient } from '../src/ai/nvidia.js'
 import { AIEngine, cleanReply } from '../src/ai/engine.js'
 import { Bot } from '../src/bot/handler.js'
 import { parseSwitch, formatDuration } from '../src/bot/commands.js'
+import { createWebServer } from '../src/web/server.js'
 import {
   JobQueue,
   decodeCookies,
@@ -32,11 +33,6 @@ import {
   safeFileName,
 } from '../src/media/youtube.js'
 import { WA_INLINE_MAX_BYTES, buildMediaMessage, parseMediaChoice, previewText } from '../src/bot/media.js'
-import { extractFiles, cleanFileName, mimeFor } from '../src/ai/files.js'
-import { splitReply, buildMessages } from '../src/ai/engine.js'
-import { fitImage, INLINE_MAX_B64 } from '../src/media/image.js'
-import { findFfmpeg, runProcess } from '../src/media/tools.js'
-import { AIError } from '../src/ai/nvidia.js'
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => silent }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -101,8 +97,6 @@ await test('Réglages : valeurs par défaut, modification, modes par discussion'
   const kv = await newKv('settings')
   const s = new Settings(kv)
   assert.equal(s.get('memory'), DEFAULT_SETTINGS().memory)
-  assert.equal(s.get('memory'), 500)
-  assert.equal(s.get('maxTokens'), 0, 'tokens illimités par défaut')
   s.set('temperature', 1.2)
   assert.equal(s.get('temperature'), 1.2)
   const ids = ['33611111111@s.whatsapp.net', '123456@lid']
@@ -111,22 +105,6 @@ await test('Réglages : valeurs par défaut, modification, modes par discussion'
   assert.ok(s.isActive('ai', ids))
   s.setActive('ai', ids, false)
   assert.equal(s.isActive('ai', ids), false)
-  await kv.close()
-})
-
-await test('Réglages : les anciennes valeurs par défaut passent aux nouvelles', async () => {
-  const kv = await newKv('settings-migrate')
-  kv.set('settings', {
-    model: 'nvidia/nemotron-3-ultra-550b-a55b',
-    maxTokens: 1024,
-    memory: 20,
-    temperature: 1.1,
-  })
-  const s = new Settings(kv)
-  assert.equal(s.get('model'), DEFAULT_SETTINGS().model)
-  assert.equal(s.get('maxTokens'), 0)
-  assert.equal(s.get('memory'), 500)
-  assert.equal(s.get('temperature'), 1.1, 'les réglages choisis sont conservés')
   await kv.close()
 })
 
@@ -266,7 +244,6 @@ class FakeWA extends EventEmitter {
     this.pairing = null
     this.sent = []
     this.deleted = []
-    this.reactions = []
     this.botIds = new Set()
     this.count = 0
   }
@@ -290,17 +267,7 @@ class FakeWA extends EventEmitter {
     return { key: { id, remoteJid: jid, fromMe: true } }
   }
 
-  async react(jid, key, text) {
-    this.reactions.push({ jid, key, text })
-    return true
-  }
-
   async presence() {}
-
-  async downloadMedia() {
-    this.downloads = (this.downloads || 0) + 1
-    return Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])
-  }
 
   async deleteForEveryone(jid, key) {
     this.deleted.push({ jid, key })
@@ -505,359 +472,63 @@ await test("Bot : .aai (l'IA te répond aussi) et .help sans menu", async () => 
   await kv.close()
 })
 
-// ---------- fichiers, images et tokens illimités ----------
+// ---------- site d'appairage ----------
 
-await test("Fichiers de l'IA : extraction, noms sûrs, blocs coupés", () => {
-  const raw = 'Voici ta page :\n```html\n<file name="../site/index.html">\n```html\n<h1>**Salut**</h1>\n# titre\n```\n</file>\n```\nEt les notes <fichier nom="notes">\nligne 1'
-  const { text, files } = extractFiles(raw)
-  assert.equal(text, 'Voici ta page :\n\nEt les notes')
-  assert.equal(files.length, 2)
-  assert.equal(files[0].name, 'index.html')
-  assert.equal(files[0].mimetype, 'text/html')
-  assert.equal(files[0].content.toString(), '<h1>**Salut**</h1>\n# titre', 'le contenu du fichier reste intact')
-  assert.equal(files[0].truncated, false)
-  assert.equal(files[1].name, 'notes.txt')
-  assert.equal(files[1].content.toString(), 'ligne 1')
-  assert.equal(files[1].truncated, true, 'bloc non refermé = fichier peut-être incomplet')
-  assert.deepEqual(extractFiles('Pas de fichier ici').files, [])
-  assert.equal(cleanFileName('a:b?.CSV'), 'ab.CSV')
-  assert.equal(mimeFor('data.csv'), 'text/csv')
-  assert.equal(mimeFor('inconnu.xyz'), 'text/plain')
-})
-
-await test('Longues réponses : découpées en plusieurs messages, sans rien perdre', () => {
-  const para = 'mot '.repeat(400).trim()
-  const long = Array.from({ length: 6 }, () => para).join('\n\n')
-  const parts = splitReply(long)
-  assert.ok(parts.length > 1)
-  assert.ok(parts.every((p) => p.length <= 4000))
-  assert.equal(parts.join(' ').replace(/\s+/g, ' '), long.replace(/\s+/g, ' '))
-  assert.deepEqual(splitReply('court'), ['court'])
-  assert.deepEqual(splitReply(''), [])
-})
-
-await test('Client NVIDIA : tokens illimités = pas de max_tokens envoyé', async () => {
-  const bodies = []
-  const fetchImpl = async (url, opts = {}) => {
-    bodies.push(JSON.parse(opts.body))
-    const data = { choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }
-    return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
-  }
-  const client = new NvidiaClient({ apiKey: 'nvapi-test', baseUrl: 'https://exemple.invalid/v1', log: silent, fetchImpl })
-  await client.chat({ model: 'org/m', messages: [{ role: 'user', content: 'a' }], maxTokens: 512 })
-  await client.chat({ model: 'org/m', messages: [{ role: 'user', content: 'a' }], maxTokens: 0 })
-  assert.equal(bodies[0].max_tokens, 512)
-  assert.equal('max_tokens' in bodies[1], false)
-})
-
-await test('Moteur IA : fichiers dans la réponse et description des images', async () => {
-  const kv = await newKv('engine-files')
-  const settings = new Settings(kv)
-  const calls = []
-  let answer = '<file name="page.html">\n<b>**gras**</b>\n</file>\nVoilà **ta** page'
-  const client = {
-    configured: true,
-    chat: async (args) => {
-      calls.push(args)
-      if (args.model === settings.get('visionModel')) throw new AIError('Modèle introuvable', { status: 404 })
-      return { text: answer, model: args.model }
-    },
-  }
-  const engine = new AIEngine({ client, settings, timeZone: 'Europe/Paris' })
-  const history = [{ r: 'them', t: 'Fais-moi une page', ts: 1, n: 'Bob' }]
-  const res = await engine.reply({ mode: 'ai', history, chat: { isGroup: false, name: 'Bob' }, ownerName: 'Alex' })
-  assert.equal(res.text, 'Voilà *ta* page')
-  assert.equal(res.files[0].content.toString(), '<b>**gras**</b>')
-  assert.match(calls[0].messages[0].content, /<file name=/)
-  await engine.reply({ mode: 'meai', history, chat: { isGroup: false, name: 'Bob' }, ownerName: 'Alex' })
-  assert.doesNotMatch(calls[1].messages[0].content, /<file name=/, 'pas de fichiers envoyés à ta place')
-  assert.match(calls[1].messages[0].content, /\[image : description\]/)
-
-  answer = 'Un chat roux sur un canapé.'
-  const seen = await engine.describeImage({ image: Buffer.from('img'), mimetype: 'image/png', caption: "C'est quoi ?" })
-  assert.equal(seen.text, 'Un chat roux sur un canapé.')
-  const [first, second] = calls.slice(2)
-  assert.equal(first.model, settings.get('visionModel'))
-  assert.equal(second.model, 'meta/llama-3.2-90b-vision-instruct', 'modèle de secours si le premier est introuvable')
-  const parts = second.messages[0].content
-  assert.match(parts[0].text, /C'est quoi \?/)
-  assert.equal(parts[1].image_url.url, `data:image/png;base64,${Buffer.from('img').toString('base64')}`)
-  await kv.close()
-})
-
-await test('Images : réduites sous la limite NVIDIA (ffmpeg)', async () => {
-  const small = Buffer.from([0xff, 0xd8, 1, 2])
-  assert.equal((await fitImage(small, 'image/jpeg')).image, small)
-  const ffmpeg = await findFfmpeg()
-  if (!ffmpeg) return console.log('   (ffmpeg absent : réduction non testée)')
-  const big = await runProcess(
-    ffmpeg.path,
-    ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'nullsrc=s=2400x1800,geq=random(1)*255:128:128', '-frames:v', '1', '-q:v', '2', '-f', 'image2pipe', '-c:v', 'mjpeg', 'pipe:1'],
-    { timeoutMs: 60_000 },
-  )
-  assert.ok(big.stdoutBuffer.length * 4 / 3 > INLINE_MAX_B64, 'image de test assez lourde')
-  const out = await fitImage(big.stdoutBuffer, 'image/jpeg', ffmpeg)
-  assert.equal(out.mimetype, 'image/jpeg')
-  assert.ok(out.image.length < big.stdoutBuffer.length)
-  assert.ok(Math.ceil(out.image.length / 3) * 4 <= INLINE_MAX_B64, `${out.image.length} octets`)
-})
-
-await test("Bot : l'IA voit les images, envoie des fichiers, tokens illimités", async () => {
-  const kv = await newKv('bot-vision')
-  const settings = new Settings(kv)
-  settings.set('replyDelay', 0)
+await test("Site : statut, mot de passe et appairage par code", async () => {
   const wa = new FakeWA()
-  const file = { name: 'page.html', mimetype: 'text/html', content: Buffer.from('<h1>Salut</h1>'), truncated: false }
-  const ai = {
-    calls: [],
-    looked: [],
-    client: fakeAI.client,
-    async describeImage(args) {
-      this.looked.push(args)
-      return { text: 'Un chat roux dort sur un canapé bleu.' }
-    },
-    async reply(args) {
-      this.calls.push(args)
-      return { text: 'Voici ta page !', files: [file] }
-    },
-    async ask() {
-      return { text: '', files: [file] }
-    },
-    async test() {
-      return { text: 'ok', ms: 1 }
-    },
+  wa.connected = false
+  wa.status = 'idle'
+  wa.requestPairing = async (phone) => {
+    const number = normalizePhone(phone)
+    wa.status = 'waiting_pair'
+    wa.pairing = { code: 'ABCD-EFGH', phone: number, expiresAt: Date.now() + 180_000 }
+    return 'ABCD-EFGH'
   }
-  const bot = new Bot({ wa, kv, settings, ai, config: { prefix: '.', botName: 'Nova', ownerName: '' }, log: silent })
-  const friend = '33633333333@s.whatsapp.net'
-  const self = wa.me.id
-  const up = async (msg, wait = 60) => {
-    await bot.onUpsert({ messages: [msg], type: 'notify' })
-    await sleep(wait)
+  const server = createWebServer({ wa, config: { adminPassword: 'secret', botName: 'Nova', port: 0 }, log: silent, settings: null })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}`
+  const call = async (p, { method = 'GET', body, headers = {} } = {}) => {
+    const res = await fetch(base + p, {
+      method,
+      headers: { 'content-type': 'application/json', ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    })
+    const text = await res.text()
+    let json = null
+    try {
+      json = JSON.parse(text)
+    } catch {
+      json = null
+    }
+    return { status: res.status, json, text }
   }
-  const photo = (remoteJid, caption = '', { fromMe = false } = {}) => ({
-    key: { remoteJid, fromMe, id: `IMG${++seq}` },
-    message: { imageMessage: { mimetype: 'image/jpeg', url: 'https://exemple.invalid/img', ...(caption ? { caption } : {}) } },
-    pushName: 'Bob',
-    messageTimestamp: Math.floor(Date.now() / 1000),
-  })
-  await up(incoming(friend, '.ai', { fromMe: true }))
-
-  // une photo sans légende : l'IA la regarde puis répond
-  let n = wa.sent.length
-  await up(photo(friend), 200)
-  assert.equal(ai.looked.length, 1)
-  assert.equal(ai.looked[0].mimetype, 'image/jpeg')
-  assert.ok(ai.calls.at(-1).history.some((e) => e.t === '[image : Un chat roux dort sur un canapé bleu.]'))
-  const out = wa.sent.slice(n).filter((s) => s.jid === friend)
-  assert.deepEqual(wa.reactions.map((r) => r.text), ['⚙️', ''], 'engrenage pendant la réponse, retiré ensuite')
-  assert.equal(out[0].text, 'Voici ta page !')
-  assert.equal(out[1].content.fileName, 'page.html')
-  assert.equal(out[1].content.mimetype, 'text/html')
-  assert.equal(out[1].content.document.toString(), '<h1>Salut</h1>')
-  const mem = bot.memory.get(friend)
-  assert.ok(!mem.some((e) => e.i), "l'image n'est regardée qu'une fois")
-  assert.deepEqual(mem.at(-1).f, [{ n: 'page.html', c: '<h1>Salut</h1>' }], "le contenu du fichier est gardé pour l'IA")
-
-  // message suivant : pas de nouveau téléchargement
-  await up(incoming(friend, 'Tu peux la modifier ?'), 200)
-  assert.equal(wa.downloads, 1)
-
-  // dans « Moi », une photo avec légende déclenche ton IA privée
-  await up(incoming(self, '.ai', { fromMe: true }))
-  n = ai.calls.length
-  await up(photo(self, 'Tu vois quoi ?', { fromMe: true }), 200)
-  assert.equal(ai.calls.length, n + 1)
-  assert.equal(ai.looked.at(-1).caption, 'Tu vois quoi ?')
-
-  // .vision off : l'image reste « [image] », pas de réponse à une photo seule
-  await up(incoming(self, '.vision off', { fromMe: true }))
-  assert.equal(settings.get('vision'), false)
-  n = ai.calls.length
-  await up(photo(friend), 200)
-  assert.equal(ai.calls.length, n)
-  assert.equal(wa.downloads, 2)
-
-  // .ask : un fichier seul est bien envoyé
-  n = wa.sent.length
-  await up(incoming(friend, '.ask fais un fichier', { fromMe: true }))
-  assert.ok(wa.sent.slice(n).some((s) => s.content?.fileName === 'page.html'))
-
-  // .tokens illimite / 0 / nombre / valeur invalide, et le menu
-  await up(incoming(self, '.tokens illimité', { fromMe: true }))
-  assert.equal(settings.get('maxTokens'), 0)
-  assert.match(wa.sent.at(-1).text, /illimitée/)
-  await up(incoming(self, '.tokens 2048', { fromMe: true }))
-  assert.equal(settings.get('maxTokens'), 2048)
-  await up(incoming(self, '.tokens 10', { fromMe: true }))
-  assert.equal(settings.get('maxTokens'), 2048)
-  await up(incoming(self, '.menu', { fromMe: true }))
-  await up(incoming(self, '15', { fromMe: true }))
-  await up(incoming(self, '0', { fromMe: true }))
-  assert.equal(settings.get('maxTokens'), 0, 'dans le menu, 0 = illimité')
-  await up(incoming(self, '.reglages', { fromMe: true }))
-  assert.match(wa.sent.at(-1).text, /Longueur max : illimitée/)
-  await kv.close()
-})
-
-await test("Fichiers : chaque demande envoie un vrai fichier (l'IA ne recopie plus « fichier envoyé »)", async () => {
-  const kv = await newKv('bot-files-again')
-  const settings = new Settings(kv)
-  settings.set('replyDelay', 0)
-  const wa = new FakeWA()
-  // Comme le vrai modèle : il imite sa réponse précédente, sinon il écrit le fichier
-  let version = 0
-  const client = {
-    configured: true,
-    listModels: async () => [],
-    chat: async ({ messages }) => {
-      const prev = messages.filter((m) => m.role === 'assistant').at(-1)
-      version++
-      return { text: prev ? prev.content.replace(/version \d+/, `version ${version}`) : 'Voilà !\n<file name="notes.txt">\nversion 1\n</file>' }
-    },
+  try {
+    assert.equal((await call('/health')).status, 200)
+    const st = await call('/api/status')
+    assert.equal(st.json.needsPassword, true)
+    assert.equal(st.json.connected, false)
+    assert.equal((await call('/api/pair', { method: 'POST', body: { phone: '33612345678' } })).status, 401)
+    assert.equal((await call('/api/login', { method: 'POST', body: { password: 'faux' } })).status, 401)
+    assert.equal((await call('/api/login', { method: 'POST', body: { password: 'secret' } })).status, 200)
+    const pair = await call('/api/pair', {
+      method: 'POST',
+      body: { phone: '+33 6 12 34 56 78' },
+      headers: { 'x-admin-password': encodeURIComponent('secret') },
+    })
+    assert.equal(pair.status, 200, pair.text)
+    assert.equal(pair.json.code, 'ABCD-EFGH')
+    assert.ok(pair.json.token)
+    const withToken = await call('/api/status', { headers: { 'x-pair-token': pair.json.token } })
+    assert.equal(withToken.json.pairing?.code, 'ABCD-EFGH')
+    const withoutToken = await call('/api/status')
+    assert.ok(!withoutToken.json.pairing, 'le code ne doit pas être visible sans jeton')
+    const home = await call('/')
+    assert.equal(home.status, 200)
+    assert.match(home.text, /<html/i)
+  } finally {
+    server.closeAllConnections?.()
+    server.close()
   }
-  const ai = new AIEngine({ client, settings, timeZone: 'Europe/Paris' })
-  const bot = new Bot({ wa, kv, settings, ai, config: { prefix: '.', botName: 'Nova', ownerName: '' }, log: silent })
-  const friend = '33644444444@s.whatsapp.net'
-  const up = async (msg, wait = 80) => {
-    await bot.onUpsert({ messages: [msg], type: 'notify' })
-    await sleep(wait)
-  }
-  await up(incoming(friend, '.ai', { fromMe: true }))
-  await up(incoming(friend, 'Envoie-moi un txt'))
-  await up(incoming(friend, 'Un autre stp'))
-  await up(incoming(friend, 'Et encore un'))
-  const docs = wa.sent.filter((s) => s.jid === friend && s.content?.document)
-  assert.deepEqual(
-    docs.map((d) => d.content.document.toString()),
-    ['version 1', 'version 2', 'version 3'],
-  )
-  assert.ok(!wa.sent.some((s) => s.text.includes('📎')))
-  await kv.close()
-})
-
-await test('Fichiers : fichier annoncé mais pas écrit → nouvelle tentative, sinon mention retirée', async () => {
-  const kv = await newKv('engine-fake-file')
-  const settings = new Settings(kv)
-  let calls = []
-  let answers = []
-  const client = {
-    configured: true,
-    chat: async ({ messages }) => {
-      calls.push(messages)
-      return { text: answers[Math.min(calls.length, answers.length) - 1] }
-    },
-  }
-  const engine = new AIEngine({ client, settings, timeZone: 'Europe/Paris' })
-  const ask = async (list) => {
-    calls = []
-    answers = list
-    return engine.ask('fais-moi un txt')
-  }
-
-  let r = await ask(['Voilà ! [📎 fichier envoyé : a.txt]', 'Voilà !\n<file name="a.txt">\nok\n</file>'])
-  assert.equal(r.files[0].name, 'a.txt')
-  assert.equal(r.text, 'Voilà !')
-  assert.equal(calls[1].at(-2).role, 'assistant')
-  assert.match(calls[1].at(-1).content, /aucune balise <file>/)
-
-  r = await ask(['Voilà ! [📎 fichier envoyé : a.txt]'])
-  assert.equal(calls.length, 2, 'une seule nouvelle tentative')
-  assert.deepEqual([r.text, r.files.length], ['Voilà !', 0], 'la fausse mention est retirée')
-  r = await ask(['[📎 fichier envoyé : a.txt]'])
-  assert.match(r.text, /pas réussi à créer le fichier/)
-
-  r = await ask(['Je ne peux pas, désolé.'])
-  assert.equal(calls.length, 1, 'réponse normale : pas de 2e appel')
-  r = await ask(["C'est fait, je t'ai envoyé le fichier !", 'Le voici :\n<file name="b.txt">\nok\n</file>'])
-  assert.equal(r.files[0].name, 'b.txt')
-
-  // nom sans guillemets accepté ; vieilles mentions retirées de l'historique
-  assert.equal(extractFiles('<file name=c.csv>\na;b\n</file>').files[0].name, 'c.csv')
-  const msgs = buildMessages({
-    mode: 'ai',
-    settings: settings.all(),
-    history: [
-      { r: 'them', t: 'un txt stp', ts: 1 },
-      { r: 'bot', m: 'ai', t: 'Voilà !\n[📎 fichier envoyé : a.txt]', ts: 2 },
-      { r: 'bot', m: 'ai', t: '', f: [{ n: 'b.txt', c: 'contenu' }], ts: 3 },
-      { r: 'them', t: 'encore', ts: 4 },
-    ],
-    chat: { isGroup: false, name: 'Bob' },
-    timeZone: 'Europe/Paris',
-  })
-  const assistant = msgs.filter((m) => m.role === 'assistant').map((m) => m.content).join('\n')
-  assert.ok(!assistant.includes('📎'), assistant)
-  assert.equal(assistant, 'Voilà !\n<file name="b.txt">\ncontenu\n</file>')
-  await kv.close()
-})
-
-await test('Bot : .help par thème, .help <commande>, menu détaillé qui reste ouvert', async () => {
-  const kv = await newKv('bot-help')
-  const settings = new Settings(kv)
-  const wa = new FakeWA()
-  const bot = new Bot({ wa, kv, settings, ai: fakeAI, config: { prefix: '.', botName: 'Nova', ownerName: '' }, log: silent })
-  const self = wa.me.id
-  const up = async (text, wait = 30) => {
-    await bot.onUpsert({ messages: [incoming(self, text, { fromMe: true })], type: 'notify' })
-    await sleep(wait)
-  }
-  const last = () => wa.sent.at(-1).text
-  const { HELP, COMMANDS } = bot.commands
-
-  // chaque entrée de l'aide est une vraie commande, et chaque commande a son aide
-  for (const h of HELP) assert.ok(Object.hasOwn(COMMANDS, h.cmd), h.cmd)
-  const documented = new Set(HELP.map((h) => COMMANDS[h.cmd]))
-  for (const [name, fn] of Object.entries(COMMANDS)) assert.ok(documented.has(fn), `.${name} n'a pas d'aide`)
-
-  await up('.help')
-  let txt = last()
-  assert.match(txt, /\*🧠 Modèle & capacités\*/)
-  assert.match(txt, /\*\.tokens\* <64-8192 ou illimite> — longueur max des réponses/)
-  assert.match(txt, /help <commande>/)
-  assert.ok(txt.length <= 4000, `aide en un seul message (${txt.length} caractères)`)
-  await up('.help .tokens')
-  assert.match(last(), /📖 \*\.tokens\*/)
-  assert.match(last(), /\*Exemples\*\n- \.tokens 2048\n- \.tokens illimite/)
-  await up('.help .memoire')
-  assert.match(last(), /📖 \*\.memoire\* <2-500>/)
-  await up('.help ia')
-  assert.match(last(), /📖 \*\.ai\* \[on\/off\]/)
-  assert.match(last(), /Autres noms : \.ia/)
-  await up('.help musique')
-  assert.match(last(), /📖 \*\.song\*/)
-  await up('.help tok')
-  assert.match(last(), /Tu cherches peut-être \*\.tokens\*/)
-
-  // menu : sections, valeurs actuelles, et il reste ouvert entre deux choix
-  await up('.menu')
-  txt = last()
-  assert.match(txt, /\*🧠 Intelligence\*/)
-  assert.match(txt, /Longueur max — _illimitée ♾️_/)
-  assert.match(txt, /Vision des images — ✅/)
-  assert.match(txt, /Me répondre aussi — ⛔/)
-  const num = (label) => String(txt.match(new RegExp(`\\*(\\d+)\\.\\* \\S+ ${label}`))[1])
-  await up(num('Mode réflexion'))
-  assert.equal(settings.get('reasoning'), true)
-  await up(num('Mode réflexion'))
-  assert.equal(settings.get('reasoning'), false, 'le menu est resté ouvert')
-  await up(num('Délai avant réponse'))
-  await up('7')
-  assert.equal(settings.get('replyDelay'), 7)
-  await up(num('Vision des images'))
-  await up('2')
-  assert.equal(settings.get('vision'), false)
-  await up(num('Personnalité'))
-  await up('0')
-  assert.match(last(), /Annulé. Le menu est toujours ouvert/)
-  await up('menu')
-  assert.match(last(), /Vision des images — ⛔/)
-  assert.match(last(), /Délai avant réponse — _7 s_/)
-  await up('0')
-  assert.match(last(), /Menu fermé/)
-  const n = wa.sent.length
-  await up('12')
-  assert.equal(wa.sent.length, n, 'menu fermé : « 12 » est un message normal')
-  await kv.close()
 })
 
 // ───────────── .song / .video ─────────────
@@ -1131,7 +802,7 @@ await test('Bot : .song bababoy → miniature, « 1 » = MP3 (fichier), « 2 » 
 
   // .help et .statut mentionnent la fonction
   await up(incoming(self, '.help', { fromMe: true }))
-  assert.match(wa.sent.at(-1).text, /\.song\*? <titre ou lien>[\s\S]*\.video\*? <titre ou lien>/)
+  assert.match(wa.sent.at(-1).text, /\.song <titre ou lien>[\s\S]*\.video <titre ou lien>/)
   await up(incoming(self, '.statut', { fromMe: true }))
   assert.match(wa.sent.at(-1).text, /Musique\/vidéo : yt-dlp test/)
 })

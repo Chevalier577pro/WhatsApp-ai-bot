@@ -8,19 +8,14 @@ import {
   isPnJid,
   normalizeJid,
   targetsMe,
-  unwrapMessage,
 } from './message.js'
 import { Memory } from './memory.js'
 import { jidToNumber } from '../utils/phone.js'
-import { TTLCache } from '../utils/ttlCache.js'
 import { createCommands } from './commands.js'
-import { splitReply } from '../ai/engine.js'
-import { fitImage } from '../media/image.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const FRESH_MS = 10 * 60_000 // on ne répond pas aux vieux messages reçus pendant une coupure
 const PENDING_MS = 5 * 60_000
-const IMAGES_PER_REPLY = 3 // images regardées au plus avant une réponse
 
 function timestampMs(t) {
   if (t == null) return Date.now()
@@ -47,7 +42,6 @@ export class Bot {
     this.lastIncoming = new Map() // dernier message reçu (pour le citer en groupe)
     this.pending = new Map() // réponses attendues par le menu
     this.errorNotified = new Map()
-    this.images = new TTLCache({ ttlMs: 30 * 60_000, max: 200 }) // images reçues, regardées seulement si l'IA répond
     this.startedAt = Date.now()
     this.media = media || null // .song / .video (créé au premier usage s'il n'est pas fourni)
     this.commands = createCommands(this)
@@ -157,31 +151,13 @@ export class Bot {
     return this.settings.get('discreet') && !ctx.self && self ? self : ctx.chat
   }
 
-  async reply(ctx, text, { here = false, files = [] } = {}) {
+  async reply(ctx, text, { here = false } = {}) {
     const target = here ? ctx.chat : this.replyChat(ctx)
     const redirected = target !== ctx.chat
     const body = redirected ? `📍 _${this.label(ctx.chat)}_\n${text}` : text
     const discreet = this.settings.get('discreet') && !ctx.self
     const options = !redirected && !discreet && ctx.msg ? { quoted: ctx.msg } : {}
-    return this.sendAll(target, { text: body, files }, options).catch((err) => this.log.warn({ err: err?.message }, 'Envoi impossible'))
-  }
-
-  /** Texte (en plusieurs messages s'il est très long) puis fichiers ; seul le premier message cite. Renvoie le premier envoyé. */
-  async sendAll(chat, { text = '', files = [] }, options = {}) {
-    let opts = options
-    let first
-    for (const part of splitReply(text)) {
-      const sent = await this.wa.send(chat, { text: part }, opts)
-      first ??= sent
-      opts = {}
-    }
-    for (const f of files || []) {
-      const caption = f.truncated ? `⚠️ Fichier peut-être incomplet : la réponse a atteint la limite de longueur (${this.prefix}tokens).` : undefined
-      const sent = await this.wa.send(chat, { document: f.content, mimetype: f.mimetype, fileName: f.name, ...(caption ? { caption } : {}) }, opts)
-      first ??= sent
-      opts = {}
-    }
-    return first
+    return this.wa.send(target, { text: body }, options).catch((err) => this.log.warn({ err: err?.message }, 'Envoi impossible'))
   }
 
   // ---------- réception ----------
@@ -196,7 +172,7 @@ export class Bot {
       `✅ *${name} est connecté à ton WhatsApp !*`,
       '',
       'Le message suivant contient ton *SESSION_ID*. Garde-le secret : il donne accès à ton compte.',
-      '👉 Colle-le dans le secret *SESSION_ID* de ton dépôt GitHub (Settings → Secrets and variables → Actions) pour que le bot se reconnecte tout seul après chaque redémarrage.',
+      '👉 Colle-le dans la variable *SESSION_ID* de ton service Render pour que le bot se reconnecte tout seul après chaque redémarrage.',
       '',
       `Tape *${this.prefix}help* ici pour voir toutes les commandes (ou *${this.prefix}menu* pour le menu numéroté).`,
     ].join('\n')
@@ -258,13 +234,12 @@ export class Bot {
     }
     const modes = this.activeModes(ctx.ids)
     if (!modes.length) return
-    const image = this.rememberImage(ctx)
-    this.memory.add(chat, { r: 'me', text: describe(ctx.content), image })
+    this.memory.add(chat, { r: 'me', text: describe(ctx.content) })
     // Dans ta discussion perso (« Moi ») avec .ai actif : tu discutes en privé avec ton IA
-    if (ctx.self && modes.includes('ai') && (text || image) && ctx.fresh) return this.schedule(ctx, 'ai', 0)
+    if (ctx.self && modes.includes('ai') && text && ctx.fresh) return this.schedule(ctx, 'ai', 0)
     this.cancel(chat) // tu as répondu toi-même : on annule la réponse automatique prévue
     // .aai : l'IA te répond aussi à toi, dans cette discussion (privée ou groupe)
-    if (!ctx.self && (text || image) && ctx.fresh && this.canReply(ctx.ids, 'aai')) this.schedule(ctx, 'aai')
+    if (!ctx.self && text && ctx.fresh && this.canReply(ctx.ids, 'aai')) this.schedule(ctx, 'aai')
   }
 
   /** Message reçu d'un contact ou d'un groupe. */
@@ -288,10 +263,9 @@ export class Bot {
     const sender = isGroup ? canonicalChat(key.participant, key.participantAlt) : chat
     const name = msg.pushName || (sender ? jidToNumber(sender) : 'Contact')
     if (!isGroup && msg.pushName) this.setLabel(chat, msg.pushName)
-    const image = this.rememberImage(ctx)
-    this.memory.add(chat, { r: 'them', name, text: describe(content), image })
+    this.memory.add(chat, { r: 'them', name, text: describe(content) })
     this.lastIncoming.set(chat, msg)
-    if ((!content.text && !image) || !ctx.fresh) return // autre média sans texte : gardé en mémoire, pas de réponse
+    if (!content.text || !ctx.fresh) return // média sans texte : gardé en mémoire, pas de réponse
     if (
       isGroup &&
       this.settings.get('groupMode') === 'mention' &&
@@ -300,39 +274,6 @@ export class Bot {
       return
     }
     this.schedule(ctx, mode)
-  }
-
-  // ---------- images ----------
-
-  /** Garde une image reçue pour que l'IA la regarde au moment de répondre. -> id du message, ou null. */
-  rememberImage(ctx) {
-    if (ctx.content?.type !== 'imageMessage' || !ctx.key?.id || !this.settings.get('vision')) return null
-    this.images.set(ctx.key.id, { msg: ctx.msg, caption: ctx.content.text || '' })
-    return ctx.key.id
-  }
-
-  /** Regarde les images récentes pas encore vues (une tentative chacune) et remplace « [image] » par leur description. */
-  async seeImages(ctx, history) {
-    const todo = history.filter((e) => e.i && this.images.has(e.i)).slice(-IMAGES_PER_REPLY)
-    if (!todo.length || !this.settings.get('vision')) return history
-    const ffmpeg = await Promise.resolve(this.media?.ffmpeg?.()).catch(() => null)
-    const seen = new Map()
-    for (const e of todo) {
-      const { msg, caption } = this.images.get(e.i)
-      this.images.delete(e.i)
-      try {
-        const raw = await this.wa.downloadMedia(msg)
-        const { image, mimetype } = await fitImage(raw, unwrapMessage(msg.message)?.imageMessage?.mimetype, ffmpeg)
-        const { text } = await this.ai.describeImage({ image, mimetype, caption })
-        if (!text) continue
-        const t = `[image : ${text}]${caption ? ` ${caption}` : ''}`
-        this.memory.setImageText(ctx.chat, e.i, t)
-        seen.set(e.i, t)
-      } catch (err) {
-        await this.notifyError(err, ctx, 'Image non analysée')
-      }
-    }
-    return history.map((e) => (seen.has(e.i) ? { ...e, t: seen.get(e.i) } : e))
   }
 
   // ---------- réponses de l'IA ----------
@@ -372,17 +313,6 @@ export class Bot {
     return { isGroup: false, name: this.label(ctx.chat) }
   }
 
-  /** Réaction de statut : ⚙️ pendant la réponse, retirée une fois répondue. */
-  async react(ctx, text) {
-    if (typeof this.wa.react !== 'function' || !ctx?.key?.id) return false
-    try {
-      return await this.wa.react(ctx.key.remoteJid || ctx.chat, ctx.key, text)
-    } catch (err) {
-      this.log.debug?.({ err: err?.message }, 'Réaction impossible')
-      return false
-    }
-  }
-
   async respond(ctx, mode) {
     const { chat } = ctx
     if (this.busy.has(chat)) {
@@ -390,33 +320,29 @@ export class Bot {
       return
     }
     if (!this.wa.connected || !this.canReply(ctx.ids, mode)) return
-    let history = this.memory.get(chat)
+    const history = this.memory.get(chat)
     const last = history[history.length - 1]
     // On répond au dernier message : celui de l'interlocuteur, ou le tien (discussion « Moi » ou .aai)
     const toOwner = ctx.self || mode === 'aai'
     if (!last || last.r !== (toOwner ? 'me' : 'them')) return
     this.busy.add(chat)
-    const gear = await this.react(ctx, '⚙️')
     try {
       await this.wa.presence(chat, 'composing')
-      history = await this.seeImages(ctx, history)
       const info = await this.chatInfo(ctx)
       const res = await this.ai.reply({ mode, history, chat: info, ownerName: this.ownerName() })
       const newer = this.memory.get(chat).filter((e) => e.ts > last.ts)
       if (!ctx.self && newer.some((e) => e.r === 'me')) return // tu as écrit entre-temps
       if (!this.canReply(ctx.ids, mode)) return // mode désactivé entre-temps
       let text = res.text
-      const files = res.files || []
       if (mode === 'meai') await sleep(Math.min(4000, 500 + text.length * 25)) // temps de frappe réaliste
-      if (text && mode !== 'meai' && this.settings.get('signature')) text += `\n\n_— ${this.settings.get('botName')} 🤖_`
+      if (mode !== 'meai' && this.settings.get('signature')) text += `\n\n_— ${this.settings.get('botName')} 🤖_`
       // .aai : l'IA cite ton message pour montrer qu'elle te répond à toi
       const quoted = mode === 'aai' ? ctx.msg : ctx.isGroup ? this.lastIncoming.get(chat) : undefined
-      await this.sendAll(chat, { text, files }, quoted ? { quoted } : {})
-      this.memory.addAfter(chat, { r: 'bot', mode, text: res.text, files }, last.ts)
+      await this.wa.send(chat, { text }, quoted ? { quoted } : {})
+      this.memory.addAfter(chat, { r: 'bot', mode, text: res.text }, last.ts)
     } catch (err) {
       await this.notifyError(err, ctx)
     } finally {
-      if (gear) await this.react(ctx, '')
       this.busy.delete(chat)
       await this.wa.presence(chat, 'paused')
       const next = this.again.get(chat)
@@ -428,14 +354,14 @@ export class Bot {
   }
 
   /** Les erreurs sont envoyées dans TA discussion perso, jamais à ton interlocuteur. */
-  async notifyError(err, ctx, title = 'Réponse IA impossible') {
+  async notifyError(err, ctx) {
     const message = err?.message || String(err)
-    this.log.warn({ err: message }, title)
+    this.log.warn({ err: message }, 'Réponse IA impossible')
     const key = message.slice(0, 80)
     if (Date.now() - (this.errorNotified.get(key) || 0) < 10 * 60_000) return
     this.errorNotified.set(key, Date.now())
     const self = this.wa.selfJid()
     if (!self) return
-    await this.wa.send(self, { text: `⚠️ *${title}* (${this.label(ctx.chat)})\n${message}` }).catch(() => {})
+    await this.wa.send(self, { text: `⚠️ *Réponse IA impossible* (${this.label(ctx.chat)})\n${message}` }).catch(() => {})
   }
 }

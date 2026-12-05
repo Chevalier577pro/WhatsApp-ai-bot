@@ -3,7 +3,7 @@ import path from 'node:path'
 
 /**
  * Mini chargeur de fichier .env (pas besoin de dépendance).
- * Ne remplace jamais une variable déjà définie (ex : secrets GitHub Actions).
+ * Ne remplace jamais une variable déjà définie (ex : variables Render).
  */
 function loadDotEnv(file = path.resolve(process.cwd(), '.env')) {
   if (!fs.existsSync(file)) return
@@ -43,12 +43,11 @@ const int = (key, fallback) => {
 export const config = Object.freeze({
   port: int('PORT', 3000),
   sessionId: env('SESSION_ID'),
+  adminPassword: env('ADMIN_PASSWORD'),
 
   nvidiaApiKey: env('NVIDIA_API_KEY'),
   nvidiaBaseUrl: env('NVIDIA_BASE_URL', 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, ''),
-  nvidiaModel: env('NVIDIA_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'),
-  // Modèle qui regarde les images reçues (doit accepter les images)
-  nvidiaVisionModel: env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+  nvidiaModel: env('NVIDIA_MODEL', 'nvidia/nemotron-3-ultra-550b-a55b'),
 
   prefix: env('PREFIX', '.'),
   botName: env('BOT_NAME', 'Nova'),
@@ -60,8 +59,8 @@ export const config = Object.freeze({
   mongoDb: env('MONGODB_DB', 'whatsapp_ai_bot'),
   dataDir: path.resolve(env('DATA_DIR', './data')),
 
-  // Site d'appairage public (génère les SESSION_ID). Le bot n'héberge aucun site.
-  pairingSiteUrl: env('PAIRING_SITE_URL', 'https://chevalier577pro.github.io/whatsapp-pairing-site').replace(/\/+$/, ''),
+  // Render définit automatiquement RENDER_EXTERNAL_URL (ex : https://mon-bot.onrender.com)
+  externalUrl: env('RENDER_EXTERNAL_URL', env('PUBLIC_URL')).replace(/\/+$/, ''),
 
   // .song / .video (tout est facultatif)
   media: Object.freeze({

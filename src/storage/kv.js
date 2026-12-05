@@ -5,7 +5,7 @@ import { serialize, deserialize } from './bufferJson.js'
 
 /**
  * Stockage fichier : un seul JSON, écrit de façon atomique (fichier temporaire + rename).
- * Attention : sur GitHub Actions, le disque est effacé à chaque run (~6 h) : utilise MongoDB pour tout conserver.
+ * Attention : sur Render (offre gratuite), le disque est effacé à chaque redémarrage.
  */
 class FileBackend {
   constructor(dir) {
