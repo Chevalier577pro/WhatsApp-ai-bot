@@ -7,7 +7,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 
 ## ✨ Fonctionnalités
 
-- 🔑 **SESSION_ID** : généré sur le [site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site) (code à 8 caractères ou QR code, captcha anti-robot). Le bot se reconnecte tout seul après chaque redémarrage.
+- 🔑 **SESSION_ID** : généré sur le [site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site) (code à 8 caractères ou QR code). Le bot se reconnecte tout seul après chaque redémarrage.
 - 🤖 **`.ai`** : un assistant IA répond aux messages de la discussion où tu l'actives.
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
@@ -39,10 +39,9 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 
 ### 2. Ton SESSION_ID
 1. Ouvre le **[site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site)**.
-2. Entre ton numéro au **format international**, sans le 0 ni le + (ex. `33612345678`), puis valide le captcha.
-3. Clique sur **Obtenir mon code**.
-4. Sur ton téléphone : **WhatsApp → Réglages → Appareils connectés → Connecter un appareil → Connecter avec un numéro de téléphone**, saisis le code.
-5. Copie le **SESSION_ID** affiché. ⚠️ Il donne accès à ton WhatsApp : ne le partage jamais, ne le mets jamais sur GitHub.
+2. Entre ton numéro au **format international**, sans le 0 ni le + (ex. `33612345678`), puis clique sur **Obtenir mon code**.
+3. Sur ton téléphone : **WhatsApp → Réglages → Appareils connectés → Connecter un appareil → Connecter avec un numéro de téléphone**, saisis le code.
+4. Copie le **SESSION_ID** affiché. ⚠️ Il donne accès à ton WhatsApp : ne le partage jamais, ne le mets jamais sur GitHub.
 
 ### 3. Le code sur GitHub
 Ce dépôt est public : **Use this template** (ou **Fork**), ou copie les fichiers dans ton dépôt (sans `node_modules`).
