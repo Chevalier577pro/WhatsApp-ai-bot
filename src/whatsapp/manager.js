@@ -359,6 +359,20 @@ export class WhatsAppManager extends EventEmitter {
     return downloadMediaMessage(msg, 'buffer', {}, { logger: baileysLogger, reuploadRequest: (m) => sock.updateMediaMessage(m) })
   }
 
+  /**
+   * Ce numéro est-il sur WhatsApp ? -> JID officiel, null (absent de WhatsApp) ou undefined (impossible de savoir).
+   */
+  async checkNumber(digits) {
+    try {
+      const res = await this.sock?.onWhatsApp?.(`${digits}@s.whatsapp.net`)
+      const hit = Array.isArray(res) ? res[0] : null
+      if (hit) return hit.exists ? hit.jid : null
+      return Array.isArray(res) ? null : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   async presence(jid, type) {
     try {
       await this.sock?.sendPresenceUpdate(type, jid)

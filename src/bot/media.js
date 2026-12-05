@@ -213,6 +213,33 @@ export function createMediaCommands(bot) {
     return true
   }
 
+  /**
+   * Version « sans question » pour l'IA : cherche, puis télécharge directement au format voulu.
+   * arg = titre ou lien, éventuellement suivi de « mp3 » / « mp4 » / « fichier » pour recevoir un fichier.
+   */
+  async function direct({ chat, arg, kind }) {
+    let query = String(arg || '').trim()
+    const asFile = /(?:^|\s)(mp3|mp4|fichier|file|document)\s*$/i.test(query)
+    query = query.replace(/(?:^|\s)(mp3|mp4|fichier|file|document)\s*$/i, '').trim()
+    if (!query) throw new Error(`Il manque le titre ou le lien (${P}${kind === 'audio' ? 'song' : 'video'} <titre ou lien>).`)
+    const media = service()
+    let item
+    try {
+      item = await media.search(query, kind)
+    } catch (err) {
+      bot.log.warn({ err: err?.message, detail: err?.detail }, 'Recherche musique/vidéo impossible (IA)')
+      throw new Error(userMessage(err))
+    }
+    if (!item) throw new Error(`Aucun résultat pour « ${query} ».`)
+    const max = media.maxSeconds(kind)
+    if (item.duration && item.duration > max) {
+      throw new Error(`« ${item.title} » dure ${formatSeconds(item.duration)} : c'est trop long (max ${Math.round(max / 60)} min).`)
+    }
+    const format = kind === 'audio' ? (asFile ? 'mp3' : 'audio') : asFile ? 'mp4' : 'video'
+    deliver(chat, item, format) // en arrière-plan : file d'attente, progression et erreurs sont gérées dedans
+    return { title: item.title, format }
+  }
+
   const song = (a) => request(a, 'audio')
   const video = (a) => request(a, 'video')
 
@@ -222,6 +249,7 @@ export function createMediaCommands(bot) {
     isStep: (step) => Object.hasOwn(STEP_KIND, step || ''),
     accepts: (pending, input) => !!parseMediaChoice(STEP_KIND[pending?.step], input),
     handleReply,
+    direct,
     idle: () => Promise.allSettled([...running]),
     statusText: () => (bot.media ? bot.media.statusText() : 'prêt au premier usage'),
   }

@@ -16,11 +16,15 @@ import { TTLCache } from '../utils/ttlCache.js'
 import { createCommands } from './commands.js'
 import { splitReply } from '../ai/engine.js'
 import { fitImage } from '../media/image.js'
+import { formatForAI, readFile } from '../ai/reader.js'
+import { createAgent } from './agent.js'
+import { Scheduler } from './scheduler.js'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const FRESH_MS = 10 * 60_000 // on ne répond pas aux vieux messages reçus pendant une coupure
 const PENDING_MS = 5 * 60_000
-const IMAGES_PER_REPLY = 3 // images regardées au plus avant une réponse
+const ATTACHMENTS_PER_REPLY = 12 // images et fichiers lus au plus avant une réponse
+const ATTACHMENT_PARALLEL = 3
 
 function timestampMs(t) {
   if (t == null) return Date.now()
@@ -50,6 +54,8 @@ export class Bot {
     this.images = new TTLCache({ ttlMs: 30 * 60_000, max: 200 }) // images reçues, regardées seulement si l'IA répond
     this.startedAt = Date.now()
     this.media = media || null // .song / .video (créé au premier usage s'il n'est pas fourni)
+    this.scheduler = new Scheduler({ bot: this, kv, log, timeZone: config.timeZone })
+    this.agent = createAgent(this) // commandes lancées par l'IA, programmation
     this.commands = createCommands(this)
   }
 
@@ -60,6 +66,30 @@ export class Bot {
     this.wa.on('open', (info) => {
       this.onOpen(info).catch((err) => this.log.error({ err: err?.message }, 'Erreur à la connexion'))
     })
+    this.scheduler.start() // messages programmés
+    this.tempTimer = setInterval(() => this.sweepTemp().catch((err) => this.log.warn({ err: err?.message }, 'Fin de session IA')), 20_000)
+    this.tempTimer.unref?.()
+  }
+
+  /** Prévient quand l'IA activée par un contact (.ai) arrive au bout de sa durée. */
+  async sweepTemp() {
+    if (!this.wa.connected) return
+    const done = new Set()
+    for (const id of this.settings.sweepTemp()) {
+      const chat = this.resolveAlias(id)
+      if (done.has(chat)) continue
+      done.add(chat)
+      this.cancel(chat)
+      const hint = this.settings.get('publicAi') ? ` Écris *${this.prefix}ai* pour la relancer.` : ''
+      await this.wa.send(chat, { text: `⏱️ Fin de la session IA.${hint}` }).catch(() => {})
+    }
+  }
+
+  /** Message dans ta discussion perso (« Moi »). */
+  async notifyOwner(text) {
+    const self = this.wa.selfJid()
+    if (!self) return
+    await this.wa.send(self, { text }).catch(() => {})
   }
 
   ownerName() {
@@ -295,6 +325,7 @@ export class Bot {
     if (
       isGroup &&
       this.settings.get('groupMode') === 'mention' &&
+      !this.settings.isTemp(ctx.ids) &&
       !targetsMe(content.contextInfo, content.text, this.wa.myIds(), this.wa.me?.number)
     ) {
       return
@@ -302,36 +333,89 @@ export class Bot {
     this.schedule(ctx, mode)
   }
 
-  // ---------- images ----------
+  // ---------- images et fichiers reçus ----------
 
-  /** Garde une image reçue pour que l'IA la regarde au moment de répondre. -> id du message, ou null. */
+  /**
+   * Garde une image ou un fichier reçu : l'IA le lit seulement au moment de répondre.
+   * -> id du message, ou null (pas un média lisible, ou lecture désactivée).
+   */
   rememberImage(ctx) {
-    if (ctx.content?.type !== 'imageMessage' || !ctx.key?.id || !this.settings.get('vision')) return null
-    this.images.set(ctx.key.id, { msg: ctx.msg, caption: ctx.content.text || '' })
+    const type = ctx.content?.type
+    if (!ctx.key?.id || (type !== 'imageMessage' && type !== 'documentMessage')) return null
+    let kind = 'image'
+    if (type === 'documentMessage') {
+      if (!this.settings.get('docs')) return null
+      kind = /^image\//i.test(unwrapMessage(ctx.msg.message)?.documentMessage?.mimetype || '') ? 'image' : 'doc'
+    }
+    if (kind === 'image' && !this.settings.get('vision')) return null
+    this.images.set(ctx.key.id, { msg: ctx.msg, caption: ctx.content.text || '', kind })
     return ctx.key.id
   }
 
-  /** Regarde les images récentes pas encore vues (une tentative chacune) et remplace « [image] » par leur description. */
+  /** Décrit une image avec le modèle de vision. -> texte pour l'IA. */
+  async describePicture(raw, mimetype, caption, ffmpeg) {
+    const { image, mimetype: mime } = await fitImage(raw, mimetype, ffmpeg)
+    const { text } = await this.ai.describeImage({ image, mimetype: mime, caption })
+    return text ? `[image : ${text}]${caption ? ` ${caption}` : ''}` : ''
+  }
+
+  /** Lit un fichier reçu (PDF, texte, Word…). -> texte pour l'IA. */
+  async readDocument({ msg, caption = '' }, ffmpeg) {
+    const node = unwrapMessage(msg.message)?.documentMessage
+    const name = node?.fileName || 'fichier'
+    const size = Number(node?.fileLength) || 0
+    const maxMb = this.config.docMaxMb || 30
+    const fail = (error) => formatForAI({ fileName: name, size, result: { label: 'fichier', text: '', error }, caption })
+    if (size > maxMb * 1048576) return fail(`trop volumineux pour être lu (maximum ${maxMb} Mo)`)
+    const raw = await this.wa.downloadMedia(msg)
+    const result = await readFile({ buffer: raw, mimetype: node?.mimetype, fileName: name, maxChars: this.config.docMaxChars || 60000 })
+    if (result.kind === 'image') {
+      if (!this.settings.get('vision')) return fail('image : la vision est désactivée')
+      return (await this.describePicture(raw, node?.mimetype, caption, ffmpeg)) || fail('image illisible')
+    }
+    return formatForAI({ fileName: name, size: size || raw.length, result, caption })
+  }
+
+  /** Contenu complet d'un fichier joint à un message (sert à `.prompt` + fichier). */
+  async readAttachmentFile(ctx) {
+    const node = unwrapMessage(ctx.msg?.message)?.documentMessage
+    if (!node) return null
+    const raw = await this.wa.downloadMedia(ctx.msg)
+    return readFile({ buffer: raw, mimetype: node.mimetype, fileName: node.fileName, maxChars: 5_000_000 })
+  }
+
+  /** Lit les images et fichiers récents pas encore vus (une tentative chacun) et remplace « [image] » / « [document] » par leur contenu. */
   async seeImages(ctx, history) {
-    const todo = history.filter((e) => e.i && this.images.has(e.i)).slice(-IMAGES_PER_REPLY)
-    if (!todo.length || !this.settings.get('vision')) return history
+    const todo = history.filter((e) => e.i && this.images.has(e.i)).slice(-ATTACHMENTS_PER_REPLY)
+    if (!todo.length) return history
     const ffmpeg = await Promise.resolve(this.media?.ffmpeg?.()).catch(() => null)
     const seen = new Map()
-    for (const e of todo) {
-      const { msg, caption } = this.images.get(e.i)
-      this.images.delete(e.i)
-      try {
-        const raw = await this.wa.downloadMedia(msg)
-        const { image, mimetype } = await fitImage(raw, unwrapMessage(msg.message)?.imageMessage?.mimetype, ffmpeg)
-        const { text } = await this.ai.describeImage({ image, mimetype, caption })
-        if (!text) continue
-        const t = `[image : ${text}]${caption ? ` ${caption}` : ''}`
-        this.memory.setImageText(ctx.chat, e.i, t)
-        seen.set(e.i, t)
-      } catch (err) {
-        await this.notifyError(err, ctx, 'Image non analysée')
+    let next = 0
+    const worker = async () => {
+      while (next < todo.length) {
+        const e = todo[next++]
+        const item = this.images.get(e.i)
+        if (!item) continue
+        this.images.delete(e.i)
+        try {
+          const text =
+            item.kind === 'doc'
+              ? await this.readDocument(item, ffmpeg)
+              : await this.describePicture(
+                  await this.wa.downloadMedia(item.msg),
+                  unwrapMessage(item.msg.message)?.imageMessage?.mimetype || unwrapMessage(item.msg.message)?.documentMessage?.mimetype,
+                  item.caption,
+                  ffmpeg,
+                )
+          if (!text) continue
+          this.memory.setImageText(ctx.chat, e.i, text)
+          seen.set(e.i, text)
+        } catch (err) {
+          await this.notifyError(err, ctx, item.kind === 'doc' ? 'Fichier non lu' : 'Image non analysée')
+        }
       }
     }
+    await Promise.all(Array.from({ length: Math.min(ATTACHMENT_PARALLEL, todo.length) }, worker))
     return history.map((e) => (seen.has(e.i) ? { ...e, t: seen.get(e.i) } : e))
   }
 
@@ -401,18 +485,32 @@ export class Bot {
       await this.wa.presence(chat, 'composing')
       history = await this.seeImages(ctx, history)
       const info = await this.chatInfo(ctx)
-      const res = await this.ai.reply({ mode, history, chat: info, ownerName: this.ownerName() })
+      const perm = toOwner ? 'owner' : 'guest' // toi : tout est permis • un contact : commandes publiques, programmation dans sa discussion
+      const res = await this.ai.reply({
+        mode,
+        history,
+        chat: info,
+        ownerName: this.ownerName(),
+        tools: mode === 'meai' ? null : this.agent.tools(perm),
+      })
       const newer = this.memory.get(chat).filter((e) => e.ts > last.ts)
       if (!ctx.self && newer.some((e) => e.r === 'me')) return // tu as écrit entre-temps
       if (!this.canReply(ctx.ids, mode)) return // mode désactivé entre-temps
       let text = res.text
       const files = res.files || []
+      // Commandes et programmations demandées par l'IA : programmé tout de suite (récapitulatif ajouté au texte), commandes lancées après l'envoi
+      let plan = null
+      if (mode !== 'meai' && (res.cmds?.length || res.schedules?.length)) {
+        plan = await this.agent.plan(res, { chat, ids: ctx.ids, isGroup: ctx.isGroup, perm, by: toOwner ? this.ownerName() : ctx.msg?.pushName || this.label(chat) })
+        if (plan.lines.length) text = [text, ...plan.lines].filter(Boolean).join('\n\n')
+      }
       if (mode === 'meai') await sleep(Math.min(4000, 500 + text.length * 25)) // temps de frappe réaliste
       if (text && mode !== 'meai' && this.settings.get('signature')) text += `\n\n_— ${this.settings.get('botName')} 🤖_`
       // .aai : l'IA cite ton message pour montrer qu'elle te répond à toi
       const quoted = mode === 'aai' ? ctx.msg : ctx.isGroup ? this.lastIncoming.get(chat) : undefined
       await this.sendAll(chat, { text, files }, quoted ? { quoted } : {})
-      this.memory.addAfter(chat, { r: 'bot', mode, text: res.text, files }, last.ts)
+      this.memory.addAfter(chat, { r: 'bot', mode, text: [res.text, ...(res.tags || [])].filter(Boolean).join('\n'), files }, last.ts)
+      if (plan) await plan.run()
     } catch (err) {
       await this.notifyError(err, ctx)
     } finally {

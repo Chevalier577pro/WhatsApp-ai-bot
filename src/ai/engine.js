@@ -5,6 +5,8 @@
  * mode 'aai'  -> l'assistant te répond à TOI dans une discussion avec quelqu'un d'autre (.aai)
  */
 import { claimsFile, extractFiles, fileFromMemory, LEGACY_MEMO, stripFakeFiles } from './files.js'
+import { buildActionsRule, hasActions, parseActions } from './actions.js'
+import { formatLocalIso } from '../utils/when.js'
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -12,8 +14,12 @@ export const MAX_MESSAGE = 4000 // au-delà, la réponse part en plusieurs messa
 // Si le modèle de vision choisi est indisponible ou refuse l'image, on essaie celui-ci
 const VISION_FALLBACKS = ['meta/llama-3.2-90b-vision-instruct']
 
+// Au-delà, les plus anciens messages ne sont plus envoyés au modèle (fichiers longs : ~4 caractères = 1 token)
+export const MAX_CONTEXT_CHARS = 300_000
+
 const MEDIA_RULE =
-  "Les images que tu as pu regarder apparaissent sous la forme [image : description] : réagis-y naturellement, comme si tu voyais l'image (sans parler de « description »). Les autres médias apparaissent entre crochets (ex : [image], [note vocale]) : si on attend ta réaction, dis simplement que tu ne peux pas les voir ou les écouter pour l'instant."
+  "Les fichiers reçus (PDF, Word, Excel, texte, code, .md, .env, archives…) apparaissent sous la forme [fichier « nom » — type] suivi de leur contenu puis [fin du fichier] : tu les as bien lus, utilise leur contenu directement (résumer, expliquer, corriger, traduire…) sans dire que tu ne peux pas ouvrir de fichiers. Si un fichier est signalé comme illisible, dis-le simplement. Plusieurs fichiers ou images peuvent arriver à la suite : tiens-en compte ensemble. "
+  + "Les images que tu as pu regarder apparaissent sous la forme [image : description] : réagis-y naturellement, comme si tu voyais l'image (sans parler de « description »). Les autres médias apparaissent entre crochets (ex : [image], [note vocale]) : si on attend ta réaction, dis simplement que tu ne peux pas les voir ou les écouter pour l'instant."
 const FILES_RULE =
   "Tu peux envoyer des fichiers (.html, .txt, .md, .csv, .json, code…). Quand on te demande un fichier, ou qu'un long contenu (page web, code complet, document) est plus pratique en pièce jointe, écris son contenu complet entre <file name=\"nom.ext\"> et </file> : il sera envoyé comme document WhatsApp. Choisis un nom et une extension adaptés, mets uniquement le contenu du fichier entre les balises (il peut être aussi long que nécessaire) et ajoute une courte phrase en dehors. Les fichiers déjà envoyés apparaissent dans l'historique avec ces balises. À chaque nouvelle demande, réécris le fichier en entier entre les balises : annoncer un fichier sans les balises n'envoie rien."
 const FILE_NUDGE =
@@ -28,7 +34,7 @@ function formatDate(timeZone, now = new Date()) {
   }
 }
 
-export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false }) {
+export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false, tools = null, task = null }) {
   const owner = ownerName || 'le propriétaire du compte'
   const tag = ownerName || 'Propriétaire' // nom utilisé entre crochets dans l'historique
   const where = chat?.isGroup
@@ -71,7 +77,7 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
     L.push(`Les messages préfixés par « [${tag}] » ont été écrits par ${owner} en personne.`)
   }
   L.push(`Personnalité : ${settings.personality}.`)
-  L.push(`Nous sommes le ${formatDate(timeZone, now)} (fuseau ${timeZone}).`)
+  L.push(`Nous sommes le ${formatDate(timeZone, now)} (fuseau ${timeZone}) — soit ${formatLocalIso((now || new Date()).getTime(), timeZone)} au format AAAA-MM-JJ HH:mm.`)
   L.push(
     'Style WhatsApp : réponses courtes et naturelles (1 à 4 phrases en général, plus long seulement si on te demande des détails). Pas de titres ni de tableaux. Mise en forme WhatsApp uniquement : *gras*, _italique_, ~barré~, listes avec « - ».',
   )
@@ -79,6 +85,12 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
   L.push(MEDIA_RULE)
   // .meai parle à ta place : pas de fichiers envoyés en ton nom
   if (mode !== 'meai') L.push(FILES_RULE)
+  if (mode !== 'meai' && tools) L.push(buildActionsRule({ tools, owner, timeZone, now: now || new Date() }))
+  if (task) {
+    L.push(
+      `TÂCHE PROGRAMMÉE : c'est maintenant l'heure d'exécuter une consigne que ${task.requester || owner} t'avait donnée à l'avance. Consigne : « ${task.instruction} ». Écris directement le message à envoyer maintenant dans cette discussion (pas de « voici le message », pas de méta-commentaire). Si la consigne demande une action (télécharger, lancer une commande…), annonce-la brièvement et utilise la balise correspondante.`,
+    )
+  }
   if (chat?.isGroup) L.push("Dans un groupe, chaque message commence par le nom de son auteur entre crochets. Ne mets pas de nom devant tes propres réponses.")
   else if (tagged) L.push("Les messages des autres participants commencent par le nom de leur auteur entre crochets. Ne mets pas de nom devant tes propres réponses.")
   if (settings.customPrompt) L.push(`Consignes supplémentaires de ${owner} : ${settings.customPrompt}`)
@@ -87,15 +99,25 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
 }
 
 /** Historique mémoire -> messages au format OpenAI (rôles alternés, fusionnés si besoin). */
-export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now }) {
+export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now, tools = null, task = null }) {
   const owner = ownerName || 'Propriétaire'
   const asOwner = mode === 'meai' // l'IA joue ton rôle
   // Une réponse .meai est envoyée « comme toi » ; une réponse .ai / .aai vient de l'assistant
   const sentAsOwner = (h) => h.r === 'me' || (h.r === 'bot' && h.m === 'meai')
   const fromAssistant = (h) => h.r === 'bot' && !!h.m && h.m !== 'meai'
   const tagThem = !!chat?.isGroup || history.some(asOwner ? fromAssistant : sentAsOwner)
+  // Contexte borné : on retire les plus anciens messages si l'ensemble devient énorme (gros fichiers)
+  let budget = MAX_CONTEXT_CHARS
+  const kept = []
+  for (let i = history.length - 1; i >= 0; i--) {
+    const h = history[i]
+    const len = String(h.t || '').length + (h.f || []).reduce((n, f) => n + (f.c?.length || 0), 0)
+    if (kept.length && budget - len < 0) break
+    budget -= len
+    kept.unshift(h)
+  }
   const out = []
-  for (const h of history) {
+  for (const h of kept) {
     const t = [String(h.t || '').replace(LEGACY_MEMO, '').trim(), ...(h.f || []).map(fileFromMemory)].filter(Boolean).join('\n')
     if (!t) continue
     let role
@@ -117,8 +139,14 @@ export function buildMessages({ mode, settings, history, chat, ownerName, timeZo
     if (prev && prev.role === role) prev.content += `\n${content}`
     else out.push({ role, content })
   }
+  if (task) {
+    const go = '[Programmation] Il est l\'heure : exécute maintenant la consigne programmée.'
+    const last = out[out.length - 1]
+    if (last?.role === 'user') last.content += `\n${go}`
+    else out.push({ role: 'user', content: go })
+  }
   while (out.length && out[0].role !== 'user') out.shift()
-  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem })
+  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem, tools, task })
   return [{ role: 'system', content: system }, ...out]
 }
 
@@ -156,7 +184,9 @@ export function splitReply(text, max = MAX_MESSAGE) {
 /** Texte de la réponse sans les fichiers, nettoyé, + les fichiers à envoyer. */
 function finish(res, names) {
   const { text, files } = extractFiles(res.text)
-  return { ...res, text: cleanReply(text, names), files }
+  // Les balises d'action sont cherchées APRÈS les fichiers : un <cmd> écrit dans un fichier n'est jamais exécuté
+  const acts = parseActions(text)
+  return { ...res, text: cleanReply(acts.text, names), files, cmds: acts.cmds, schedules: acts.schedules, tags: acts.tags }
 }
 
 export class AIEngine {
@@ -189,18 +219,30 @@ export class AIEngine {
       } catch {}
     }
     if (!res.files.length) res.text = stripFakeFiles(res.text)
-    if (!res.text && !res.files.length) res.text = FILE_FAILED
+    if (!res.text && !res.files.length && !hasActions(res)) res.text = FILE_FAILED
     return res
   }
 
-  async reply({ mode, history, chat, ownerName }) {
+  async reply({ mode, history, chat, ownerName, tools = null }) {
     const s = this.settings.all()
     const messages = this.#withReasoningFlag(
       s.model,
-      buildMessages({ mode, settings: s, history, chat, ownerName, timeZone: this.timeZone }),
+      buildMessages({ mode, settings: s, history, chat, ownerName, timeZone: this.timeZone, now: new Date(), tools: mode === 'meai' ? null : tools }),
       s.reasoning,
     )
     return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], files: mode !== 'meai' })
+  }
+
+  /** Tâche programmée (.programai, ou programmée par l'IA) : l'IA rédige maintenant ce qu'elle doit envoyer. */
+  async task({ instruction, history = [], chat, ownerName, tools = null, requester = '' }) {
+    const s = this.settings.all()
+    const recent = history.slice(-30)
+    const messages = this.#withReasoningFlag(
+      s.model,
+      buildMessages({ mode: 'ai', settings: s, history: recent, chat, ownerName, timeZone: this.timeZone, now: new Date(), tools, task: { instruction, requester } }),
+      s.reasoning,
+    )
+    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName] })
   }
 
   /** Question directe à l'IA (commande .ask / .test). */

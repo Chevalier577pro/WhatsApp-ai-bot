@@ -25,7 +25,13 @@ export const DEFAULT_SETTINGS = () => ({
   signature: false,
   discreet: true,
   reasoning: false,
+  docs: true, // l'IA lit les fichiers reçus (PDF, Word, texte, .md, .env…)
+  publicAi: false, // un contact peut écrire .ai pour activer l'IA quelques minutes (max 1 h) dans sa discussion
+  publicAiMax: 60, // durée maximale de cette activation, en minutes (jamais plus de 60)
+  publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion
 })
+
+export const PUBLIC_AI_HARD_MAX = 60
 
 /** Réglages de l'IA + conversations où .ai / .meai / .aai sont actifs (persistés dans le KVStore). */
 export class Settings {
@@ -88,13 +94,59 @@ export class Settings {
     this.kv.set(key, [...this.#set(mode)])
   }
 
-  /** ids = toutes les formes connues de la conversation (JID numéro + JID LID). */
-  isActive(mode, ids) {
+  /**
+   * ids = toutes les formes connues de la conversation (JID numéro + JID LID).
+   * Pour « ai », une activation temporaire demandée par un contact (.ai) compte aussi (sauf temp: false).
+   */
+  isActive(mode, ids, { temp = true } = {}) {
     const set = this.#set(mode)
-    return ids.some((id) => id && set.has(id))
+    if (ids.some((id) => id && set.has(id))) return true
+    return mode === 'ai' && temp && this.tempExpiry(ids) > 0
+  }
+
+  // ---------- activation temporaire (un contact écrit .ai) ----------
+
+  /** Fin (ms) de l'activation temporaire de cette discussion, ou 0 si aucune / expirée. */
+  tempExpiry(ids, now = Date.now()) {
+    const temp = this.kv.get('tempAi', {})
+    return Math.max(0, ...ids.map((id) => (id && temp[id] > now ? temp[id] : 0)))
+  }
+
+  isTemp(ids) {
+    return this.tempExpiry(ids) > 0
+  }
+
+  setTemp(ids, expiresAt) {
+    const temp = { ...this.kv.get('tempAi', {}) }
+    for (const id of ids) if (id) temp[id] = expiresAt
+    this.kv.set('tempAi', temp)
+  }
+
+  clearTemp(ids) {
+    const temp = { ...this.kv.get('tempAi', {}) }
+    let changed = false
+    for (const id of ids) if (id && id in temp) (delete temp[id], (changed = true))
+    if (changed) this.kv.set('tempAi', temp)
+    return changed
+  }
+
+  /** Retire les activations expirées -> liste des discussions qui viennent de s'arrêter. */
+  sweepTemp(now = Date.now()) {
+    const temp = this.kv.get('tempAi', {})
+    const expired = Object.keys(temp).filter((id) => !(temp[id] > now))
+    if (!expired.length) return []
+    const rest = { ...temp }
+    for (const id of expired) delete rest[id]
+    this.kv.set('tempAi', Object.keys(rest).length ? rest : null)
+    return expired
+  }
+
+  tempList(now = Date.now()) {
+    return Object.entries(this.kv.get('tempAi', {})).filter(([, until]) => until > now)
   }
 
   setActive(mode, ids, on) {
+    if (mode === 'ai') this.clearTemp(ids) // l'activation du propriétaire remplace (ou coupe) celle d'un contact
     const set = this.#set(mode)
     for (const id of ids) {
       if (!id) continue
@@ -105,6 +157,7 @@ export class Settings {
   }
 
   clearMode(mode) {
+    if (mode === 'ai') this.kv.set('tempAi', null)
     this.#set(mode).clear()
     this.#persist(mode)
   }

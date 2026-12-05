@@ -5,7 +5,10 @@
  */
 import { fileForMemory } from '../ai/files.js'
 
-const MAX_TEXT = 2000
+const MAX_TEXT = 20_000 // un message normal (même très long : prompt collé, code…)
+const MAX_ATTACHMENT = 70_000 // contenu d'un fichier lu (PDF, document…)
+// Une discussion = une seule entrée du stockage (MongoDB limite un document à 16 Mo) : on borne sa taille totale.
+const MAX_TOTAL_CHARS = 900_000
 
 export class Memory {
   constructor(kv, getLimit = () => 20) {
@@ -19,6 +22,15 @@ export class Memory {
 
   #limit() {
     return Math.max(2, Math.min(500, Number(this.getLimit()) || 500))
+  }
+
+  /** Retire les plus anciens messages si la discussion devient trop lourde. */
+  #fit(list) {
+    const size = (e) => (e.t?.length || 0) + (e.f || []).reduce((n, f) => n + (f.c?.length || 0), 0) + 40
+    let total = list.reduce((n, e) => n + size(e), 0)
+    let start = 0
+    while (total > MAX_TOTAL_CHARS && start < list.length - 1) total -= size(list[start++])
+    return start ? list.slice(start) : list
   }
 
   get(chat) {
@@ -48,7 +60,7 @@ export class Memory {
     if (entry.image) item.i = String(entry.image) // image pas encore regardée par l'IA (id du message)
     if (entry.files?.length) item.f = entry.files.slice(0, 5).map(fileForMemory) // fichiers envoyés par l'IA
     list.splice(index, 0, item)
-    this.kv.set(this.#key(chat), list.slice(-this.#limit()))
+    this.kv.set(this.#key(chat), this.#fit(list.slice(-this.#limit())))
   }
 
   /** Remplace « [image] » par sa description une fois l'image regardée. */
@@ -56,9 +68,9 @@ export class Memory {
     const list = this.get(chat)
     const index = list.findIndex((e) => e.i === imageId)
     if (index === -1) return
-    const item = { ...list[index], t: String(text).slice(0, MAX_TEXT) }
+    const item = { ...list[index], t: String(text).slice(0, MAX_ATTACHMENT) }
     delete item.i
-    this.kv.set(this.#key(chat), [...list.slice(0, index), item, ...list.slice(index + 1)])
+    this.kv.set(this.#key(chat), this.#fit([...list.slice(0, index), item, ...list.slice(index + 1)]))
   }
 
   last(chat) {

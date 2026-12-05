@@ -14,8 +14,14 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
 - 👁️ **L'IA voit les images** : une photo reçue (avec ou sans légende) est regardée par un modèle de vision NVIDIA avant la réponse (`.vision` pour régler).
 - 📎 **L'IA envoie des fichiers** : demande-lui une page `.html`, un `.txt`, un `.csv`, du code… elle l'envoie en pièce jointe (avec `.ai`, `.aai` et `.ask`, pas avec `.meai`).
+- 📎 **L'IA lit tous les fichiers** : PDF, Word, Excel, PowerPoint, `.txt`, `.md`, `.env`, `.json`, code, `.csv`, `.zip`… et **plusieurs fichiers / plusieurs images en même temps** (`.fichiers on/off`).
+- 🛠️ **L'IA lance les commandes elle-même** : « tu peux me télécharger cette vidéo ? » → *« Oui, je la télécharge maintenant ! »* puis elle tape `.video` dans son coin et t'envoie le résultat (`.song`, `.video` et toutes tes autres commandes).
+- ⏰ **`.program`** et **`.programai`** : le bot demande le message (ou la consigne pour l'IA) puis l'heure, et l'envoie tout seul. Ouvert à tout le monde.
+- 🗓️ **L'IA programme elle-même** : « programme-moi demain à 16h pour Valentin (+33…) le message : salut » → c'est programmé et envoyé à la bonne personne, à la bonne heure (messages, demandes à l'IA ou commandes).
+- 🌐 **`.ai` par tes contacts** (option `.publicai on`) : dans une discussion où l'IA est coupée, la personne écrit `.ai` et choisit la durée (jusqu'à 1 h).
+- ♾️ **Consignes perso sans limite de caractères** (`.prompt`, `.perso`) : `.prompt +texte` ajoute à la suite, ou envoie un fichier `.txt` avec la légende `.prompt`.
 - ♾️ **Longueur illimitée par défaut** (`.tokens <n>` pour limiter) ; les longues réponses arrivent en plusieurs messages.
-- 📋 **Menu numéroté** (`.menu`, options 1 à 21 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
+- 📋 **Menu numéroté** (`.menu`, options 1 à 22 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
 - 📖 **`.help`** : toutes les commandes par thème ; **`.help <commande>`** donne le détail, des exemples et les autres noms (ex. `.help tokens`).
 - 🎵 **`.song`** et 🎬 **`.video`** : un titre (ou un lien) → miniature → choix **MP3 / audio WhatsApp** ou **MP4 / vidéo WhatsApp**. Accessibles **à tout le monde**, pas seulement à toi.
 - 🧠 **Choix du modèle** parmi tous les modèles NVIDIA (liste paginée, recherche, test automatique).
@@ -118,6 +124,7 @@ Le plus simple : envoie **`.menu`** dans ta discussion « Moi » (ou dans n'impo
 | | **🔧 Outils** |
 | 20 | 🧹 Effacer la mémoire ici |
 | 21 | 📊 Statut & SESSION_ID |
+| 22 | 🌐 Contacts & fichiers (.ai public, .program public, lecture des fichiers) |
 | 0 | ❌ Fermer le menu |
 
 Le menu affiche la valeur actuelle de chaque réglage (✅ / ⛔, modèle, longueur…) et **reste ouvert** : enchaîne les numéros, tape **menu** pour le revoir et **0** pour le fermer (un message qui n'est pas un numéro le ferme aussi).
@@ -141,7 +148,13 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 | `.models [page ou mot]` | Liste des modèles NVIDIA |
 | `.model <numéro ou nom>` | Change de modèle (testé automatiquement) |
 | `.perso <texte>` | Personnalité de l'IA |
-| `.prompt <texte>` | Consignes perso (infos sur toi, règles…) |
+| `.prompt <texte>` | Consignes perso (infos sur toi, règles…) — **sans limite de caractères**. `.prompt +texte` ajoute à la suite · un fichier joint avec la légende `.prompt` devient tes consignes |
+| `.fichiers on/off` | L'IA lit les fichiers reçus (PDF, Word, texte, `.md`, `.env`, zip…) |
+| `.publicai on/off` · `.publicai 30` | Tes contacts peuvent écrire `.ai` pour activer l'IA (durée max en minutes, jamais plus de 60) |
+| `.progpublic on/off` | Tes contacts peuvent utiliser `.program` / `.programai` |
+| `.program [numéro]` | Programme un message : le bot demande le message puis l'heure (ouvert à tous) |
+| `.programai [numéro]` | Programme une réponse de l'IA : consigne puis heure (ouvert à tous) |
+| `.programs` · `.unprogram <n° ou all>` | Voir · annuler les programmations |
 | `.owner <prénom>` | Ton prénom |
 | `.nom <nom>` | Nom de l'assistant |
 | `.temp <0 à 2>` | Créativité des réponses |
@@ -166,6 +179,67 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 - **`.aai`** : en plus, l'IA **te répond à toi**. Exemple : tu envoies « salut » à un pote, l'IA te répond dans la même discussion (en citant ton message). ��a marche aussi en groupe. Il faut que `.ai` ou `.meai` soit déjà actif ; `.stop` coupe tout.
 
 💡 Pour des réponses `.meai` crédibles, décris-toi avec `.prompt` : âge, ville, études ou métier, centres d'intérêt, façon d'écrire (emojis, abréviations…).
+
+### 📎 Fichiers et images lus par l'IA
+
+Quand l'IA est active dans la discussion, tout ce que tu (ou ton contact) envoies est lu avant la réponse :
+
+| Type | Ce que l'IA voit |
+|---|---|
+| Texte, code, `.md`, `.env`, `.json`, `.csv`, `.log`, `.html`… (même sans extension) | le contenu complet |
+| **PDF** | le texte de toutes les pages (un PDF scanné sans texte : envoie plutôt des photos) |
+| **Word** `.docx`, **Excel** `.xlsx`, **PowerPoint** `.pptx`, LibreOffice, EPUB, RTF | le texte, les feuilles, les diapositives |
+| **Archives `.zip`** | la liste des fichiers + le contenu des fichiers texte à l'intérieur |
+| **Images** (plusieurs à la fois, même envoyées comme document) | une description par le modèle de vision |
+| Audio, vidéo, autres binaires | le nom, le type et la taille (le contenu n'est pas analysé) |
+
+- Tu peux envoyer **plusieurs fichiers et images à la suite** : ils sont lus ensemble (jusqu'à 12 par réponse), puis l'IA répond à l'ensemble.
+- Une question posée plus tard sur le fichier marche : son contenu reste en mémoire.
+- Réglages : `DOC_MAX_CHARS` (60 000 caractères lus par fichier), `DOC_MAX_MB` (30 Mo max) ; `.fichiers off` pour désactiver.
+- La mémoire de chaque discussion est bornée (~900 000 caractères) pour rester très en dessous de la limite de 16 Mo d'un document MongoDB.
+
+### 🛠️ L'IA lance des commandes toute seule
+
+Demande-lui en langage naturel :
+
+> *« Tu peux me télécharger cette vidéo https://youtu.be/… ? »* → « Oui, je la télécharge maintenant ! » (puis la vidéo arrive)
+> *« Mets-moi Despacito en mp3 »* · *« passe la température à 0.3 »* · *« active la signature »*
+
+- Dans **ta discussion « Moi »** (ou avec `.aai`), elle peut lancer **toutes tes commandes**, sauf `.menu`, `.session`, `.reinit`, `.stopall` (trop sensibles) et `.program` (elle programme avec sa propre méthode, voir plus bas).
+- Avec **un contact** (ou en groupe), elle ne peut lancer que `.song`, `.video` et les petits outils (`.calc`, `.de`, `.pile`, `.8ball`, `.choix`, `.citation`, `.heure`) : un contact ne peut jamais modifier tes réglages.
+- Le contenu d'un fichier ou d'un message transféré n'est jamais un ordre : l'IA n'obéit qu'à la personne qui lui écrit.
+
+### ⏰ Programmation : `.program`, `.programai` et l'IA
+
+**`.program`** (ouvert à tous) → le bot demande **quel message**, puis **à quelle heure** :
+
+```
+.program
+> Quel message veux-tu envoyer ?   → Pense à acheter du pain
+> À quelle heure ?                 → dans 2h   (ou 16h30 · demain 9h · vendredi 18h · 25/12 à 10h · 2026-12-25 10:00)
+✅ Programmé (n°a1b2) …
+```
+
+- **`.programai`** : pareil, mais tu donnes une **consigne** (« Souhaite-moi un bon anniversaire avec humour », « Résume-moi l'actu », « .song bababoy »). À l'heure dite, **l'IA rédige elle-même** sa réponse (et lance la commande si besoin) et l'envoie.
+- Quand c'est **toi** qui tapes `.program` dans la discussion d'un contact, la commande est effacée et les questions arrivent dans « Moi » (rien n'est envoyé par erreur au contact). Tu peux viser quelqu'un d'autre : `.program +33612345678` ou `.program 0612345678` (indicatif par défaut : `DEFAULT_COUNTRY_CODE`, 33).
+- Un contact programme **dans sa propre discussion**, 10 programmations en attente au maximum (`.progpublic off` pour couper).
+- **L'IA programme à ta place** : *« programme-moi demain à 16h pour Valentin (+33600000000) le message : salut »* → elle répond qu'elle s'en occupe, le bot ajoute le récapitulatif exact (destinataire, date, n°) et envoie le message à l'heure dite, **à la bonne personne**. Elle peut aussi programmer une demande pour l'IA (« demain 8h, donne-moi la météo ») ou une commande (« dans 1h, lance .song … »). Le numéro est vérifié (il doit être sur WhatsApp) ; un prénom déjà connu du bot (discussions précédentes) marche aussi.
+- `.programs` liste tout, `.unprogram <n°>` annule, `.unprogram all` annule tout. Les heures sont celles de `TIME_ZONE` (Europe/Paris par défaut).
+- ⚠️ Les programmations sont dans le stockage du bot : **sans MongoDB, elles sont perdues à chaque redémarrage** (toutes les ~6 h sur GitHub Actions). Mets `MONGODB_URI` pour les garder. Un envoi manqué pendant une coupure part au retour du bot s'il a moins de 6 h de retard ; sinon tu es prévenu dans « Moi ».
+
+### 🌐 `.ai` par tes contacts (`.publicai`)
+
+Désactivé par défaut. Avec **`.publicai on`** (ou menu → *Contacts & fichiers*), quelqu'un qui t'écrit **`.ai`** dans une discussion (ou un groupe) où l'IA est coupée peut l'activer lui-même :
+
+```
+Contact : .ai
+Bot     : Pendant combien de temps ? (maximum 1 h)   →   30 min   (ou « .ai 30 » directement)
+Bot     : ✅ IA activée pour 30 min !
+```
+
+- Durée libre mais **jamais plus de 60 minutes** (`.publicai 30` abaisse le plafond). `.ai off` arrête avant. À la fin, le bot prévient dans la discussion.
+- Si tu as déjà activé `.ai` ou `.meai` dans la discussion, rien ne change. Ces sessions sont listées dans `.actifs`.
+- Les droits de l'IA sont ceux d'un contact (voir plus haut) : elle ne touche jamais à tes réglages.
 
 ### Mode discret (activé par défaut)
 

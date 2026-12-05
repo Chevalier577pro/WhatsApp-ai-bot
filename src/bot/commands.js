@@ -1,5 +1,9 @@
-import { DEFAULT_SETTINGS } from '../settings.js'
+import { DEFAULT_SETTINGS, PUBLIC_AI_HARD_MAX } from '../settings.js'
 import { createMediaCommands } from './media.js'
+import { WHEN_HELP, parseDurationMinutes, parseWhen } from '../utils/when.js'
+
+/** Une commande « publique » renvoie PASS quand elle ne doit rien faire : le message est alors traité normalement (par l'IA). */
+export const PASS = Symbol('pass')
 
 const ON = new Set(['on', 'oui', 'yes', 'activer', 'active', 'start', 'true'])
 const OFF = new Set(['off', 'non', 'no', 'desactiver', 'désactiver', 'stop', 'false'])
@@ -21,6 +25,9 @@ export function formatDuration(ms) {
 }
 
 /** maxTokens = 0 : illimité. */
+/** 90 -> « 1 h 30 », 30 -> « 30 min » */
+export const durationText = (m) => (m >= 60 ? `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}` : `${m} min`)
+
 export const tokensText = (v) => (Number(v) > 0 ? `${v} tokens` : 'illimitée ♾️')
 
 /**
@@ -34,7 +41,6 @@ export function createCommands(bot) {
   const { settings, wa, ai, memory } = bot
   const P = bot.prefix
   const mediaCmds = createMediaCommands(bot) // .song / .video
-  const PUBLIC_COMMANDS = new Set(Object.keys(mediaCmds.COMMANDS)) // .song / .video : tout le monde
   const publicPendingKey = (ctx) =>
     `public:${ctx?.chat || ''}${ctx?.isGroup ? `#${ctx?.key?.participant || ''}` : ''}`
   let modelList = [] // dernière liste de modèles affichée (pour « .model <numéro> »)
@@ -89,6 +95,7 @@ export function createCommands(bot) {
   async function listActive({ say }) {
     const { ai: aiChats, meai: meaiChats, aai: aaiChats } = bot.activeList()
     const fmt = (ids) => (ids.length ? ids.map((id) => `- ${bot.label(id)}`).join('\n') : '- _aucune_')
+    const temps = [...new Map(settings.tempList().map(([id, until]) => [bot.resolveAlias(id), until])).entries()]
     return say(
       [
         '📋 *Discussions actives*',
@@ -101,6 +108,7 @@ export function createCommands(bot) {
         '',
         `🙋 *L'IA te répond aussi* (${aaiChats.length})`,
         fmt(aaiChats),
+        ...(temps.length ? ['', `⏱️ *Sessions .ai temporaires* (${temps.length})`, ...temps.map(([id, until]) => `- ${bot.label(id)} — encore ${formatDuration(until - Date.now())}`)] : []),
       ].join('\n'),
     )
   }
@@ -220,18 +228,41 @@ export function createCommands(bot) {
     cmd: 'perso',
     emoji: '🎭',
     label: 'Personnalité',
-    max: 500,
+    max: Infinity, // aucune limite de caractères
     example: 'sarcastique mais bienveillant',
     resetValue: () => DEFAULT_SETTINGS().personality,
   })
-  const customPrompt = textSetting('customPrompt', {
+  const promptPreview = (v, n = 400) => (String(v).length > n ? `${String(v).slice(0, n)}…_ (${String(v).length} caractères)` : `${v}_`)
+  const customPromptBase = textSetting('customPrompt', {
     cmd: 'prompt',
     emoji: '📝',
     label: 'Consignes perso',
-    max: 2000,
+    max: Infinity, // AUCUNE limite de caractères (avant : 2000)
     example: 'Je suis étudiant à Lyon, tutoie tout le monde',
     resetValue: () => '',
+    show: (v) => `_${promptPreview(v)}`,
+    done: (v) => `📝 Consignes perso enregistrées ✅ (${v.length} caractères, aucune limite)\n👉 *${P}prompt +<texte>* pour ajouter à la suite • *${P}prompt reset* pour effacer.`,
   })
+  /** .prompt <texte> • .prompt +<texte> (ajoute à la suite) • .prompt + un fichier joint (son contenu devient les consignes) */
+  async function customPrompt(a) {
+    let text = String(a.arg || '').trim()
+    const add = text.match(/^(?:\+|add\b|ajoute\b|ajouter\b)\s*([\s\S]*)$/i)
+    if (add) text = add[1].trim()
+    if (a.ctx?.content?.type === 'documentMessage') {
+      let file
+      try {
+        file = await bot.readAttachmentFile(a.ctx)
+      } catch (err) {
+        return a.say(`❌ Impossible de lire ce fichier : ${err?.message || err}`)
+      }
+      if (!file?.text) return a.say(`❌ Je n'ai pas pu lire ce fichier${file?.error ? ` : ${file.error}` : ''}.`)
+      text = [text, file.text].filter(Boolean).join('\n\n')
+    } else if (add && !text) {
+      return a.say(`📝 *${P}prompt +<texte>* ajoute ce texte à la suite de tes consignes actuelles.`)
+    }
+    if (add) text = [settings.get('customPrompt'), text].filter(Boolean).join('\n\n')
+    return customPromptBase({ ...a, arg: text })
+  }
   const botNameCmd = textSetting('botName', {
     cmd: 'nom',
     emoji: '🏷️',
@@ -352,6 +383,183 @@ export function createCommands(bot) {
     off: 'Réponses directes et rapides.',
   })
 
+  const docsSwitch = switchSetting('docs', {
+    emoji: '📎',
+    label: 'Lecture des fichiers',
+    on: "L'IA lit les fichiers reçus (PDF, Word, Excel, texte, .md, .env, archives…) avant de répondre.",
+    off: 'Les fichiers reçus restent de simples « [document] » pour l’IA.',
+  })
+  const progPublic = switchSetting('publicProgram', {
+    emoji: '⏰',
+    label: `${P}program / ${P}programai pour tes contacts`,
+    on: 'Tes contacts (et les groupes) peuvent programmer un message ou une réponse de l’IA dans leur propre discussion.',
+    off: 'Seul toi peux programmer des messages.',
+  })
+
+  const publicMax = () => Math.min(PUBLIC_AI_HARD_MAX, Math.max(1, Number(settings.get('publicAiMax')) || PUBLIC_AI_HARD_MAX))
+
+  /** .publicai [on/off/durée max] : un contact peut écrire .ai pour activer l'IA quelque temps (max 1 h). */
+  async function publicAiCmd({ arg, say }) {
+    const a = String(arg || '').trim()
+    const show = () => `🌐 *.ai pour tes contacts* : ${settings.get('publicAi') ? 'activé ✅' : 'désactivé ⛔'} • durée maximale : *${durationText(publicMax())}*`
+    if (!a) {
+      return say(
+        `${show()}\nQuand c'est activé, quelqu'un qui t'écrit *${P}ai* dans une discussion où l'IA est coupée peut l'activer lui-même pour la durée qu'il choisit (jamais plus de ${PUBLIC_AI_HARD_MAX} min).\n👉 *${P}publicai on* • *${P}publicai off* • *${P}publicai 30* (durée max en minutes)`,
+      )
+    }
+    const sw = parseSwitch(a)
+    const minutes = parseDurationMinutes(a)
+    if (sw !== null) settings.set('publicAi', sw)
+    else if (minutes) settings.set('publicAiMax', Math.min(PUBLIC_AI_HARD_MAX, Math.max(1, minutes)))
+    else return say('❌ Réponds *on*, *off* ou une durée max (ex : *30*, *1h*).')
+    return say(show())
+  }
+
+  // ---------- .ai pour les contacts (activation temporaire) ----------
+
+  function activateTemp(a, minutes) {
+    const max = publicMax()
+    const m = Math.min(max, Math.max(1, Math.round(minutes)))
+    settings.setTemp(a.t.ids, Date.now() + m * 60_000)
+    const note = minutes > max ? `\n_(durée limitée à ${durationText(max)})_` : ''
+    return a.say(
+      `✅ *IA activée pour ${durationText(m)}* !${note}\nÉcris-moi, je te réponds. Tu peux aussi m'envoyer des fichiers ou des images, me demander de lancer *${P}song* / *${P}video* ou de te programmer un rappel.\n_${P}ai off pour arrêter avant._`,
+    )
+  }
+
+  /** .ai tapé par un contact : active l'IA dans sa discussion pour un temps limité (si tu l'as autorisé avec .publicai). */
+  async function guestAi(a) {
+    const { t, arg, say } = a
+    if (!settings.get('publicAi')) return PASS
+    const word = String(arg || '').trim()
+    const until = settings.tempExpiry(t.ids)
+    if (/^(off|non|no|stop|fin|arr[eê]t|d[eé]sactiver|couper)$/i.test(word)) {
+      if (!until) return PASS
+      settings.clearTemp(t.ids)
+      bot.cancel(t.chat)
+      return say('⛔ IA désactivée dans cette discussion.')
+    }
+    if (settings.isActive('ai', t.ids, { temp: false }) || settings.isActive('meai', t.ids)) return PASS // déjà activée par le propriétaire
+    if (word && parseSwitch(word) !== true) {
+      const minutes = parseDurationMinutes(word)
+      if (minutes) return activateTemp(a, minutes)
+    }
+    if (until) return say(`🤖 L'IA est déjà active ici pour encore *${formatDuration(until - Date.now())}*.\n_${P}ai off pour l'arrêter._`)
+    bot.setPending(a.pendingKey || a.menuChat, { step: 'tempai', target: t, perm: 'guest' })
+    return say(
+      `🤖 *Activer l'IA dans cette discussion*\n⏱️ Pendant combien de temps ? (maximum *${durationText(publicMax())}*)\nEx : *10 min* • *30* • *1h*\n\n_Réponds *0* pour annuler._`,
+    )
+  }
+
+  // ---------- .program / .programai / .programs / .unprogram ----------
+
+  const whenError = {
+    format: "Je n'ai pas compris l'heure.",
+    past: 'Cette date est déjà passée.',
+    far: 'Trop loin dans le futur (maximum 1 an).',
+    date: "Cette date n'existe pas.",
+  }
+
+  /** Premier pas : demande le message (ou la consigne pour l'IA). */
+  async function programStart(a, kind) {
+    const owner = a.perm === 'owner'
+    if (!owner && !settings.get('publicProgram')) return PASS
+    let dest = { jid: a.t.chat, label: '', here: true }
+    const arg = String(a.arg || '').trim()
+    if (owner && arg) {
+      try {
+        dest = await bot.agent.resolveRecipient(arg, { here: a.t.chat })
+      } catch (err) {
+        return a.say(`❌ ${err?.message || err}`)
+      }
+    }
+    const destLabel = dest.here ? (a.t.self ? 'toi' : bot.label(a.t.chat)) : dest.label
+    bot.setPending(a.pendingKey || a.menuChat, {
+      step: kind === 'ai' ? 'proga_text' : 'prog_text',
+      target: a.t,
+      perm: a.perm,
+      dest: dest.jid,
+      destLabel,
+    })
+    const where = `📍 Destinataire : _${destLabel}_`
+    if (kind === 'ai') {
+      return a.say(
+        `🤖 *Programmer une réponse de l'IA*\n${where}\n✍️ Que doit faire l'IA à l'heure choisie ? Donne-lui une consigne ou une demande.\nEx : « Souhaite-lui un bon anniversaire avec humour » • « Résume-moi l'actu du jour » • « .song bababoy »\n\n_Réponds *0* pour annuler._`,
+      )
+    }
+    return a.say(`⏰ *Programmer un message*\n${where}\n✍️ Quel message veux-tu envoyer ? Écris-le tel qu'il doit arriver.\n\n_Réponds *0* pour annuler._`)
+  }
+
+  /** Deuxième pas : on a le texte, on demande l'heure. */
+  async function programText(a, kind) {
+    const body = String(a.arg || '').trim()
+    const key = a.pendingKey || a.menuChat
+    const step = kind === 'ai' ? 'proga_when' : 'prog_when'
+    if (!body) {
+      bot.setPending(key, { ...a.pending })
+      return a.say('❌ Écris le message (ou *0* pour annuler).')
+    }
+    bot.setPending(key, { ...a.pending, step, body })
+    return a.say(`⏰ *À quelle heure ?*\n${WHEN_HELP}\n_(fuseau ${bot.config?.timeZone || 'Europe/Paris'} • *0* pour annuler)_`)
+  }
+
+  /** Troisième pas : on a l'heure, on programme. */
+  async function programWhen(a, kind) {
+    const p = a.pending
+    const key = a.pendingKey || a.menuChat
+    const when = parseWhen(a.arg, { tz: bot.config?.timeZone || 'Europe/Paris' })
+    if (!when.at) {
+      bot.setPending(key, { ...p })
+      return a.say(`❌ ${whenError[when.error] || whenError.format}\n${WHEN_HELP}`)
+    }
+    let job
+    try {
+      job = bot.scheduler.add({
+        type: kind === 'ai' ? 'ai' : 'text',
+        chat: p.dest,
+        body: p.body,
+        at: when.at,
+        perm: p.perm,
+        origin: p.target.chat,
+        by: p.perm === 'owner' ? bot.ownerName() : bot.label(p.target.chat),
+        name: p.dest === p.target.chat ? '' : p.destLabel,
+      })
+    } catch (err) {
+      return a.say(`❌ Programmation impossible : ${err?.message || err}`)
+    }
+    return a.say(bot.agent.confirmation(job, p.destLabel || 'cette discussion'))
+  }
+
+  async function programsCmd(a) {
+    const owner = a.perm === 'owner'
+    if (!owner && !settings.get('publicProgram')) return PASS
+    const jobs = bot.scheduler.list(owner ? {} : { origin: a.t.chat })
+    if (!jobs.length) return a.say(`⏰ Aucune programmation en attente.\n👉 *${P}program* (message) • *${P}programai* (réponse de l'IA)`)
+    const shown = jobs.slice(0, 30).map((j) => bot.scheduler.describe(j))
+    return a.say(
+      [`⏰ *Programmations en attente* (${jobs.length})`, '', ...shown, jobs.length > shown.length ? `… et ${jobs.length - shown.length} autres` : '', `🗑️ *${P}unprogram <n°>* pour annuler • *${P}unprogram all* pour tout annuler`]
+        .filter((l) => l !== '')
+        .join('\n'),
+    )
+  }
+
+  async function unprogramCmd(a) {
+    const owner = a.perm === 'owner'
+    if (!owner && !settings.get('publicProgram')) return PASS
+    const arg = String(a.arg || '').trim()
+    const scope = owner ? {} : { origin: a.t.chat }
+    if (!arg) return a.say(`🗑️ *${P}unprogram <n°>* annule une programmation (numéros : *${P}programs*) • *${P}unprogram all* les annule toutes.`)
+    if (/^(all|tout|toutes)$/i.test(arg)) {
+      const n = bot.scheduler.cancelAll(scope)
+      return a.say(n ? `🗑️ ${n} programmation${n > 1 ? 's' : ''} annulée${n > 1 ? 's' : ''}.` : '⏰ Aucune programmation en attente.')
+    }
+    const job = bot.scheduler.cancel(arg, scope)
+    return a.say(job ? `🗑️ Programmation n°${job.id} annulée.` : `❌ Aucune programmation n°${arg.replace(/^#/, '')} (voir *${P}programs*).`)
+  }
+
+  const programCmd = (a) => programStart(a, 'text')
+  const programAiCmd = (a) => programStart(a, 'ai')
+
   async function groups({ arg, say, menuChat, pending }) {
     const a = String(arg || '').trim().toLowerCase()
     const describeMode = (v) => (v === 'all' ? 'à *tous* les messages' : 'seulement quand on te *mentionne* ou te répond')
@@ -468,7 +676,9 @@ export function createCommands(bot) {
         `- Modèle : ${s.model}`,
         `- Vision (images) : ${s.vision ? s.visionModel : 'désactivée'}`,
         `- Personnalité : ${s.personality}`,
-        `- Consignes perso : ${s.customPrompt ? s.customPrompt.slice(0, 200) : '_aucune_'}`,
+        `- Consignes perso : ${s.customPrompt ? (s.customPrompt.length > 200 ? `${s.customPrompt.slice(0, 200)}… (${s.customPrompt.length} caractères)` : s.customPrompt) : '_aucune_'}`,
+        `- Lecture des fichiers : ${s.docs ? 'oui' : 'non'}`,
+        `- Contacts : .ai ${s.publicAi ? `oui (max ${durationText(Math.min(PUBLIC_AI_HARD_MAX, s.publicAiMax || 60))})` : 'non'} • .program ${s.publicProgram ? 'oui' : 'non'}`,
         `- Température : ${s.temperature}`,
         `- Longueur max : ${tokensText(s.maxTokens)}`,
         `- Mémoire : ${s.memory} messages`,
@@ -500,6 +710,7 @@ export function createCommands(bot) {
     ['perso', '🎨 Personnalisation'],
     ['reglages', '⚙️ Réglages'],
     ['media', '🎵 Musique & vidéos (ouvert à tous)'],
+    ['prog', '⏰ Programmation (ouvert à tous)'],
     ['compte', '🔑 Compte'],
     ['outils', '🧰 Petits outils'],
   ]
@@ -513,6 +724,7 @@ export function createCommands(bot) {
     { cat: 'outils', cmd: 'heure', args: '', short: 'date et heure actuelles', detail: 'Date et heure dans ton fuseau (TIME_ZONE).', examples: ['heure'] },
     { cat: 'ia', cmd: 'ai', args: '[on/off]', short: "l'assistant IA répond aux messages reçus ici", detail: "L'assistant IA répond aux messages reçus dans cette discussion, en se présentant comme ton assistant. Dans « Moi », c'est ton IA privée.", examples: ['ai', 'ai off'] },
     { cat: 'ia', cmd: 'meai', args: '[on/off]', short: "l'IA répond à ta place, avec ton style", detail: "L'IA répond comme toi, en imitant ton style. Si tu réponds toi-même avant elle, elle se tait. Remplace .ai dans cette discussion.", examples: ['meai', 'meai off'] },
+    { cat: 'ia', cmd: 'publicai', args: '[on/off/durée max]', short: 'tes contacts peuvent écrire .ai pour activer l\'IA (max 1 h)', detail: "Si c'est activé, quelqu'un qui t'écrit .ai dans une discussion où l'IA est coupée peut l'activer lui-même pour la durée qu'il choisit (10 min, 30 min, 1h…) : jamais plus de 60 minutes. Il peut l'arrêter avec .ai off. Tu peux régler la durée maximale (en minutes).", examples: ['publicai on', 'publicai 30', 'publicai off'] },
     { cat: 'ia', cmd: 'aai', args: '[on/off]', short: "l'IA te répond aussi à toi ici", detail: "L'IA répond aussi à TES messages dans cette discussion (privée ou groupe), en les citant. Il faut d'abord .ai ou .meai.", examples: ['aai', 'aai off'] },
     { cat: 'ia', cmd: 'stop', short: "coupe l'IA dans cette discussion", detail: 'Désactive .ai, .meai et .aai dans cette discussion.' },
     { cat: 'ia', cmd: 'stopall', short: "coupe l'IA partout", detail: "Désactive l'IA dans toutes les discussions." },
@@ -534,11 +746,17 @@ export function createCommands(bot) {
     { cat: 'reglages', cmd: 'delai', args: '<0-120>', short: "secondes d'attente avant de répondre", detail: "J'attends ce délai pour regrouper les messages envoyés à la suite.", examples: ['delai 5'] },
     { cat: 'reglages', cmd: 'groupes', args: 'tout/mention', short: 'en groupe : répondre à tout, ou seulement si on te mentionne', examples: ['groupes mention'] },
     { cat: 'reglages', cmd: 'discret', args: '[on/off]', short: 'efface tes commandes et répond dans « Moi »' },
+    { cat: 'reglages', cmd: 'fichiers', args: '[on/off]', short: "l'IA lit les fichiers reçus (PDF, Word, texte…)", detail: "L'IA lit le contenu des fichiers reçus : PDF, Word, Excel, PowerPoint, .txt, .md, .env, .json, code, archives .zip… (et regarde les images). Plusieurs fichiers à la suite sont lus ensemble.", examples: ['fichiers off'] },
+    { cat: 'reglages', cmd: 'progpublic', args: '[on/off]', short: 'tes contacts peuvent utiliser .program / .programai' },
     { cat: 'reglages', cmd: 'signature', args: '[on/off]', short: "signe les réponses de l'assistant" },
     { cat: 'reglages', cmd: 'reglages', short: 'voir tous les réglages' },
     { cat: 'reglages', cmd: 'reinit', short: 'remettre les réglages par défaut', detail: 'Les discussions actives sont conservées.' },
     { cat: 'media', cmd: 'song', args: '<titre ou lien>', short: 'musique : MP3 (fichier) ou audio WhatsApp', detail: 'Envoie la miniature, puis réponds *1* (MP3 en fichier) ou *2* (audio WhatsApp). Tes contacts peuvent aussi l’utiliser.', examples: ['song bababoy'] },
     { cat: 'media', cmd: 'video', args: '<titre ou lien>', short: 'vidéo : MP4 (fichier) ou vidéo WhatsApp', detail: 'Envoie la miniature, puis réponds *1* (MP4 en fichier) ou *2* (vidéo WhatsApp). Tes contacts peuvent aussi l’utiliser.', examples: ['video daft punk around the world'] },
+    { cat: 'prog', cmd: 'program', args: '[numéro]', short: 'programmer un message à une heure précise', detail: "Le bot te demande le message, puis l'heure (ex : 16h30, demain 9h, dans 2h, vendredi 18h, 25/12 à 10h). Il l'envoie tout seul à l'heure dite, dans la discussion. Toi seul peux ajouter un numéro pour écrire à quelqu'un d'autre.", examples: ['program', 'program +33612345678'] },
+    { cat: 'prog', cmd: 'programai', args: '[numéro]', short: "programmer une réponse de l'IA à une heure précise", detail: "Comme .program, mais tu donnes une consigne ou une demande : à l'heure dite, l'IA rédige elle-même sa réponse (ou lance une commande) et l'envoie.", examples: ['programai', 'programai +33612345678'] },
+    { cat: 'prog', cmd: 'programs', short: 'voir les programmations en attente' },
+    { cat: 'prog', cmd: 'unprogram', args: '<n° ou all>', short: 'annuler une programmation', examples: ['unprogram a1b2', 'unprogram all'] },
     { cat: 'compte', cmd: 'statut', short: 'état du bot' },
     { cat: 'compte', cmd: 'session', short: 'recevoir ton SESSION_ID dans « Moi »', detail: 'Garde-le secret : il donne accès à ton WhatsApp.' },
     { cat: 'compte', cmd: 'ping', short: 'vérifier que le bot répond' },
@@ -572,7 +790,7 @@ export function createCommands(bot) {
   async function commandList({ arg, say }) {
     const query = String(arg || '').trim().toLowerCase()
     if (query) return say(commandHelp(query))
-    const lines = [`📖 *Aide de ${settings.get('botName')}*`, '_Commandes réservées à toi, sauf 🎵 (ouvertes à tous)._']
+    const lines = [`📖 *Aide de ${settings.get('botName')}*`, `_Commandes réservées à toi, sauf 🎵 et ⏰ (ouvertes à tous)${settings.get('publicAi') ? ` et *${P}ai* (activation temporaire par tes contacts)` : ''}._`]
     for (const [cat, title] of HELP_CATS) {
       lines.push('', `*${title}*`, ...HELP.filter((h) => h.cat === cat).map((h) => `${usage(h)} — ${h.short}`))
     }
@@ -583,6 +801,8 @@ export function createCommands(bot) {
         ? "- Envoie une photo : l'IA la voit et peut en parler."
         : `- La vision est coupée : *${P}vision on* pour que l'IA voie les photos.`,
       "- Demande un fichier (.html, .txt, .csv…) : l'IA l'envoie en pièce jointe.",
+      "- Envoie-lui des fichiers (PDF, Word, .md, .env, zip…) et plusieurs images à la fois : elle les lit.",
+      "- Demande-lui de faire des commandes (« télécharge cette vidéo… ») ou de programmer un message (« demain 16h, écris à Valentin +33… : salut »).",
       `- *${P}help <commande>* : détail et exemples (ex : *${P}help tokens*).`,
       `- *${P}menu* : tout régler en répondant par des numéros.`,
     )
@@ -664,7 +884,7 @@ export function createCommands(bot) {
           value: () => (settings.get('customPrompt') ? `_${cut(settings.get('customPrompt'))}_` : '_aucune_'),
           run: (a) => {
             const current = settings.get('customPrompt')
-            return askFor(a, 'prompt', `📝 Consignes actuelles : ${current ? `_${current}_` : '_aucune_'}\n\nEnvoie tes consignes (ex : « Je suis étudiant à Lyon, tutoie tout le monde »), ou *reset* pour les effacer.`)
+            return askFor(a, 'prompt', `📝 Consignes actuelles : ${current ? `_${promptPreview(current)}` : '_aucune_'}\n\nEnvoie tes consignes (ex : « Je suis étudiant à Lyon, tutoie tout le monde »), sans limite de longueur. *+texte* ajoute à la suite, *reset* efface.`)
           },
         },
         {
@@ -745,6 +965,17 @@ export function createCommands(bot) {
             return session(a)
           },
         },
+        {
+          icon: '🌐',
+          label: 'Contacts & fichiers',
+          value: () => `${yes(settings.get('publicAi'))} .ai • ${yes(settings.get('publicProgram'))} .program • ${yes(settings.get('docs'))} fichiers`,
+          run: (a) =>
+            askFor(
+              a,
+              'contacts',
+              `🌐 *Contacts & fichiers*\n- *.ai* par les contacts : ${onOff(settings.get('publicAi'))} (max ${durationText(publicMax())})\n- *.program* par les contacts : ${onOff(settings.get('publicProgram'))}\n- Lecture des fichiers : ${onOff(settings.get('docs'))}\n\n*1.* Contacts : activer .ai\n*2.* Contacts : désactiver .ai\n*3.* Durée max de .ai : 15 min\n*4.* Durée max de .ai : 30 min\n*5.* Durée max de .ai : 1 h\n*6.* Activer .program pour les contacts\n*7.* Désactiver .program pour les contacts\n*8.* Activer la lecture des fichiers\n*9.* Désactiver la lecture des fichiers`,
+            ),
+        },
       ],
     ],
   ]
@@ -783,6 +1014,36 @@ export function createCommands(bot) {
   /** Réponses aux questions du menu (le texte que tu envoies après avoir choisi un numéro). */
   const STEPS = {
     ...mediaCmds.STEPS,
+    tempai: (a) => {
+      const minutes = parseDurationMinutes(a.arg)
+      if (!minutes) {
+        bot.setPending(a.pendingKey || a.menuChat, { ...a.pending })
+        return a.say('❌ Je n\'ai pas compris la durée. Exemples : *10 min*, *30*, *1h* (*0* pour annuler).')
+      }
+      return activateTemp(a, minutes)
+    },
+    prog_text: (a) => programText(a, 'text'),
+    prog_when: (a) => programWhen(a, 'text'),
+    proga_text: (a) => programText(a, 'ai'),
+    proga_when: (a) => programWhen(a, 'ai'),
+    async contacts(a) {
+      const choice = {
+        1: () => publicAiCmd({ ...a, arg: 'on' }),
+        2: () => publicAiCmd({ ...a, arg: 'off' }),
+        3: () => publicAiCmd({ ...a, arg: '15' }),
+        4: () => publicAiCmd({ ...a, arg: '30' }),
+        5: () => publicAiCmd({ ...a, arg: '60' }),
+        6: () => progPublic({ ...a, arg: 'on' }),
+        7: () => progPublic({ ...a, arg: 'off' }),
+        8: () => docsSwitch({ ...a, arg: 'on' }),
+        9: () => docsSwitch({ ...a, arg: 'off' }),
+      }[a.arg.trim()]
+      if (!choice) {
+        bot.setPending(a.menuChat, { ...a.pending })
+        return a.say('❌ Réponds par un numéro de *1* à *9* (*0* pour revenir au menu).')
+      }
+      return choice()
+    },
     perso: personality,
     prompt: customPrompt,
     owner: ownerNameCmd,
@@ -967,6 +1228,25 @@ export function createCommands(bot) {
     commands: commandList,
     ai: aiCmd,
     ia: aiCmd,
+    publicai: publicAiCmd,
+    aipublic: publicAiCmd,
+    contactsai: publicAiCmd,
+    program: programCmd,
+    programme: programCmd,
+    programmer: programCmd,
+    programai: programAiCmd,
+    progai: programAiCmd,
+    programia: programAiCmd,
+    programs: programsCmd,
+    programmes: programsCmd,
+    programmations: programsCmd,
+    unprogram: unprogramCmd,
+    deprogram: unprogramCmd,
+    annuleprog: unprogramCmd,
+    progpublic: progPublic,
+    fichiers: docsSwitch,
+    docs: docsSwitch,
+    files: docsSwitch,
     meai: (a) => toggleMode(a, 'meai'),
     aai: toggleAai,
     stop: stopHere,
@@ -1041,9 +1321,11 @@ export function createCommands(bot) {
     const fn = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : null
     if (!fn) return false
     const arg = body.slice(name.length).trim()
-    const menuChat = bot.replyChat(ctx)
+    // .program / .programai : les questions (message, heure) passent TOUJOURS par ta discussion « Moi », jamais par la discussion visée
+    const privateFlow = PRIVATE_FLOW.has(fn) && !!wa.selfJid()
+    const menuChat = privateFlow ? wa.selfJid() : bot.replyChat(ctx)
     bot.clearPending(menuChat) // une nouvelle commande annule le menu en cours
-    if (settings.get('discreet') && !ctx.self) {
+    if ((settings.get('discreet') || privateFlow) && !ctx.self) {
       Promise.resolve()
         .then(() => wa.deleteForEveryone(ctx.chat, ctx.key))
         .catch(() => {})
@@ -1051,10 +1333,13 @@ export function createCommands(bot) {
     const a = {
       t: { chat: ctx.chat, ids: ctx.ids, isGroup: ctx.isGroup, self: ctx.self },
       arg,
-      say: (text, files) => bot.reply(ctx, text, { files }),
+      say: privateFlow
+        ? (text, files) => bot.sendAll(menuChat, { text: ctx.self ? text : `📍 _${bot.label(ctx.chat)}_\n${text}`, files }).catch(() => {})
+        : (text, files) => bot.reply(ctx, text, { files }),
       sayHere: (text, files) => bot.reply(ctx, text, { here: true, files }),
       sayRaw: (text) => wa.send(menuChat, { text }).catch(() => {}),
       menuChat,
+      perm: 'owner',
       pending: null,
       ctx,
     }
@@ -1068,6 +1353,29 @@ export function createCommands(bot) {
   }
 
   /** .song / .video : ouverts à tout le monde, sans toucher aux autres commandes (réservées au propriétaire). */
+  // Commandes que tout le monde peut taper (le reste est réservé au propriétaire)
+  const PRIVATE_FLOW = new Set([programCmd, programAiCmd])
+  const { song: songFn, video: videoFn } = mediaCmds.COMMANDS
+  const GUEST = {
+    ...mediaCmds.COMMANDS,
+    ai: guestAi,
+    ia: guestAi,
+    program: programCmd,
+    programme: programCmd,
+    programmer: programCmd,
+    programai: programAiCmd,
+    progai: programAiCmd,
+    programia: programAiCmd,
+    programs: programsCmd,
+    programmes: programsCmd,
+    programmations: programsCmd,
+    unprogram: unprogramCmd,
+    deprogram: unprogramCmd,
+    annuleprog: unprogramCmd,
+  }
+  const PUBLIC_COMMANDS = new Set(Object.keys(GUEST))
+  const PUBLIC_STEPS = new Set(['tempai', 'prog_text', 'prog_when', 'proga_text', 'proga_when'])
+
   async function runPublic(ctx) {
     const body = String(ctx.text || '').slice(P.length).trim()
     const name = (body.split(/\s+/)[0] || '').toLowerCase()
@@ -1084,11 +1392,12 @@ export function createCommands(bot) {
       sayRaw: (text) => wa.send(menuChat, { text }).catch(() => {}),
       menuChat,
       pendingKey,
+      perm: 'guest',
       pending: null,
       ctx,
     }
     try {
-      await mediaCmds.COMMANDS[name](a)
+      if ((await GUEST[name](a)) === PASS) return false
     } catch (err) {
       bot.log.error({ err: err?.message, cmd: name }, 'Erreur de commande publique')
       await a.say(`⚠️ ${err?.message || err}`)
@@ -1097,8 +1406,43 @@ export function createCommands(bot) {
   }
 
   async function handlePublicPending(ctx, pending, key) {
-    if (!mediaCmds.isStep(pending?.step)) return false
+    if (!mediaCmds.isStep(pending?.step) && !PUBLIC_STEPS.has(pending?.step)) return false
     return handlePending(ctx, pending, key)
+  }
+
+  // ---------- commandes lancées par l'IA ----------
+
+  // Pour toi : tout sauf ce qui est interactif ou sensible. Pour un contact : .song, .video et les petits outils sans danger.
+  const OWNER_AI_BLOCKED = new Set([menu, session, factoryReset, stopAll, programCmd, programAiCmd])
+  const GUEST_AI_ALLOWED = new Set([songFn, videoFn, calcCmd, deCmd, pileCmd, ballCmd, choixCmd, citationCmd, heureCmd])
+
+  function canExec(name, perm) {
+    const fn = Object.hasOwn(COMMANDS, String(name || '')) ? COMMANDS[name] : null
+    if (!fn) return false
+    return perm === 'owner' ? !OWNER_AI_BLOCKED.has(fn) : GUEST_AI_ALLOWED.has(fn)
+  }
+
+  /** Liste des commandes que l'IA a le droit de lancer (pour son prompt). */
+  function catalog(perm) {
+    return HELP.filter((h) => canExec(h.cmd, perm)).map((h) => `- ${P}${h.cmd}${h.args ? ` ${h.args}` : ''} — ${h.short}`)
+  }
+
+  /** Lance une commande « comme si on l'avait tapée » et envoie le résultat dans la discussion. -> { ok, error? } */
+  async function exec({ name, arg = '', chat, ids, isGroup = false, self = false, perm = 'guest' }) {
+    const key = String(name || '').toLowerCase()
+    if (!canExec(key, perm)) return { ok: false, error: `La commande « ${P}${key} » n'existe pas ou n'est pas autorisée ici.` }
+    const fn = COMMANDS[key]
+    try {
+      if (fn === songFn || fn === videoFn) {
+        const r = await mediaCmds.direct({ chat, arg, kind: fn === songFn ? 'audio' : 'video' })
+        return { ok: true, ...r }
+      }
+      const say = (text, files) => bot.sendAll(chat, { text, files }).catch((err) => bot.log.warn({ err: err?.message }, 'Envoi impossible'))
+      await fn({ t: { chat, ids: ids || [chat], isGroup, self }, arg, say, sayHere: say, sayRaw: (text) => say(text), menuChat: chat, perm, pending: null, ctx: null })
+      return { ok: true }
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) }
+    }
   }
 
   return {
@@ -1108,6 +1452,9 @@ export function createCommands(bot) {
     handlePublicPending,
     publicPendingKey,
     handleReply: mediaCmds.handleReply,
+    exec,
+    canExec,
+    catalog,
     mediaIdle: mediaCmds.idle,
     COMMANDS,
     MENU,

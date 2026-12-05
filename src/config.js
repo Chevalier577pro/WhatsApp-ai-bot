@@ -56,6 +56,12 @@ export const config = Object.freeze({
   timeZone: env('TIME_ZONE', 'Europe/Paris'),
   logLevel: env('LOG_LEVEL', 'info'),
 
+  // Numéros saisis sans indicatif (ex : 06 12 34 56 78) pour .program et les messages programmés par l'IA
+  defaultCountryCode: env('DEFAULT_COUNTRY_CODE', '33').replace(/\D/g, ''),
+  // Fichiers lus par l'IA : caractères gardés par fichier, taille maximale téléchargée (Mo)
+  docMaxChars: Math.max(2000, int('DOC_MAX_CHARS', 60000)),
+  docMaxMb: Math.max(1, int('DOC_MAX_MB', 30)),
+
   mongoUri: env('MONGODB_URI'),
   mongoDb: env('MONGODB_DB', 'whatsapp_ai_bot'),
   dataDir: path.resolve(env('DATA_DIR', './data')),
