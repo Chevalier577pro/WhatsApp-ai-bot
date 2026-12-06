@@ -753,13 +753,28 @@ export class MediaService {
    * Renvoie { file, mimetype, fileName, size, seconds, width, height, title, thumb, cleanup }.
    */
   async prepare(item, format, { onStage } = {}) {
-    const kind = format === 'mp3' || format === 'audio' ? 'audio' : 'video'
+    const [job] = await this.prepareMany(item, [format], { onStage })
+    return job
+  }
+
+  /**
+   * Un seul téléchargement, plusieurs formats (option « 3 » de .song / .video).
+   * formats : tous de la même famille (['mp3', 'audio'] ou ['mp4', 'video']).
+   * Renvoie un tableau de jobs (dans l'ordre demandé) ; leur cleanup() est partagé (dossier unique, idempotent).
+   */
+  async prepareMany(item, formats, { onStage } = {}) {
+    const list = [...new Set(formats)]
+    const isAudio = (f) => f === 'mp3' || f === 'audio'
+    const kind = isAudio(list[0]) ? 'audio' : 'video'
+    if (!list.length || list.some((f) => (isAudio(f) ? 'audio' : 'video') !== kind)) {
+      throw new MediaError('⚙️ Formats incompatibles.')
+    }
     const maxSeconds = this.maxSeconds(kind)
     if (item.duration && item.duration > maxSeconds) {
       throw new MediaError(`⏱️ Trop long : ${formatSeconds(item.duration)} (max ${Math.round(maxSeconds / 60)} min).`)
     }
     const [bin, ffmpeg] = await Promise.all([this.ytdlp(), this.ffmpeg()])
-    if (format === 'mp3' && !ffmpeg) throw new MediaError('⚙️ ffmpeg est introuvable : conversion en MP3 impossible.')
+    if (list.includes('mp3') && !ffmpeg) throw new MediaError('⚙️ ffmpeg est introuvable : conversion en MP3 impossible.')
     await fsp.mkdir(JOBS_DIR, { recursive: true })
     const dir = await fsp.mkdtemp(path.join(JOBS_DIR, 'job-'))
     const cleanup = () => fsp.rm(dir, { recursive: true, force: true }).catch(() => {})
@@ -769,26 +784,33 @@ export class MediaService {
       const probe = ffmpeg ? await this.probe(ffmpeg, file) : {}
       const title = (!item.placeholderTitle && item.title) || meta.title || item.title || 'media'
       const artist = cleanChannel(item.channel || meta.artist || meta.uploader || meta.channel || '')
-      const result = await this.convert({ ffmpeg, file, probe, format, dir, item, title, artist, onStage })
-      const { size } = await fsp.stat(result.file)
-      if (size > this.opts.maxMb * 1024 * 1024) {
-        throw new MediaError(`📦 Fichier trop lourd : ${toMb(size)} Mo (max ${this.opts.maxMb} Mo).`)
+      const converted = new Map() // « mp4 » et « vidéo WhatsApp » donnent exactement le même fichier : converti une seule fois
+      const jobs = []
+      for (const format of list) {
+        const key = kind === 'video' ? 'video' : format
+        if (!converted.has(key)) converted.set(key, await this.convert({ ffmpeg, file, probe, format, dir, item, title, artist, onStage }))
+        const result = converted.get(key)
+        const { size } = await fsp.stat(result.file)
+        if (size > this.opts.maxMb * 1024 * 1024) {
+          throw new MediaError(`📦 Fichier trop lourd : ${toMb(size)} Mo (max ${this.opts.maxMb} Mo).`)
+        }
+        const seconds = result.seconds ?? probe.duration ?? (Number.isFinite(meta.duration) ? meta.duration : null) ?? item.duration
+        jobs.push({
+          format,
+          file: result.file,
+          mimetype: result.mimetype,
+          fileName: `${safeFileName(title)}${path.extname(result.file)}`,
+          size,
+          seconds: Number.isFinite(seconds) ? Math.round(seconds) : null,
+          width: result.width ?? probe.width ?? null,
+          height: result.height ?? probe.height ?? null,
+          title,
+          artist,
+          thumb: this.thumbs.get(item.id)?.small || null,
+          cleanup,
+        })
       }
-      const seconds = result.seconds ?? probe.duration ?? (Number.isFinite(meta.duration) ? meta.duration : null) ?? item.duration
-      return {
-        format,
-        file: result.file,
-        mimetype: result.mimetype,
-        fileName: `${safeFileName(title)}${path.extname(result.file)}`,
-        size,
-        seconds: Number.isFinite(seconds) ? Math.round(seconds) : null,
-        width: result.width ?? probe.width ?? null,
-        height: result.height ?? probe.height ?? null,
-        title,
-        artist,
-        thumb: this.thumbs.get(item.id)?.small || null,
-        cleanup,
-      }
+      return jobs
     } catch (err) {
       await cleanup()
       throw err

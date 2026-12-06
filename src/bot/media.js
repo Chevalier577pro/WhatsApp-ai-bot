@@ -4,12 +4,19 @@ import { MediaService, formatSeconds, userMessage } from '../media/youtube.js'
 
 /**
  * .song et .video : miniature + choix du format, puis téléchargement en arrière-plan.
- *  .song  → 1. MP3 (fichier)  2. Audio WhatsApp
- *  .video → 1. MP4 (fichier)  2. Vidéo WhatsApp
+ *  .song  → 1. MP3 (fichier)  2. Audio WhatsApp  3. Les deux (MP3 + audio WhatsApp)
+ *  .video → 1. MP4 (fichier)  2. Vidéo WhatsApp  3. Les deux (MP4 + vidéo WhatsApp)
+ * L'option 3 ne télécharge la source qu'une seule fois, puis envoie les deux versions.
  */
 
 const YT_SHORT = 'https://youtu.be/'
 export const WA_INLINE_MAX_BYTES = 64 * 1024 * 1024 // au-delà, l'audio/la vidéo part en fichier
+
+// « 3 », « les 2 », « les deux », « both », « tout »…
+const BOTH_RE = /^(3|les ?2|les ?deux|2 en 1|both|tout|all|mp3 ?\+ ?audio|mp4 ?\+ ?vid[eé]o)$/i
+
+/** Formats envoyés pour l'option « 3 » (dans l'ordre). */
+export const BOTH_FORMATS = { audio: ['mp3', 'audio'], video: ['mp4', 'video'] }
 
 export const MEDIA_KINDS = {
   audio: {
@@ -18,6 +25,7 @@ export const MEDIA_KINDS = {
     options: [
       { format: 'mp3', label: '🎧 MP3 (fichier)', re: /^(1|mp3|fichier|file|doc|document)$/i },
       { format: 'audio', label: '🔊 Audio WhatsApp', re: /^(2|audio|vocal|son|wa|whatsapp|audio whatsapp)$/i },
+      { format: 'both', label: '📦 Les 2 (MP3 + audio WhatsApp)', re: BOTH_RE },
     ],
   },
   video: {
@@ -26,13 +34,16 @@ export const MEDIA_KINDS = {
     options: [
       { format: 'mp4', label: '📁 MP4 (fichier)', re: /^(1|mp4|fichier|file|doc|document)$/i },
       { format: 'video', label: '▶️ Vidéo WhatsApp', re: /^(2|vid[eé]o|wa|whatsapp|vid[eé]o whatsapp)$/i },
+      { format: 'both', label: '📦 Les 2 (MP4 + vidéo WhatsApp)', re: BOTH_RE },
     ],
   },
 }
 
 const STEP_KIND = { song: 'audio', video: 'video' }
-const SHORT = { mp3: 'MP3', audio: 'audio WhatsApp', mp4: 'MP4', video: 'vidéo WhatsApp' }
+const SHORT = { mp3: 'MP3', audio: 'audio WhatsApp', mp4: 'MP4', video: 'vidéo WhatsApp', both: '' }
 const DONE = { mp3: 'MP3 envoyé', audio: 'audio WhatsApp envoyé', mp4: 'MP4 envoyé', video: 'vidéo WhatsApp envoyée' }
+const SHORT_BOTH = { audio: 'MP3 + audio WhatsApp', video: 'MP4 + vidéo WhatsApp' }
+const DONE_BOTH = { audio: 'MP3 et audio WhatsApp envoyés', video: 'MP4 et vidéo WhatsApp envoyés' }
 
 /** « 1 », « mp3 », « 2 », « audio »… → format choisi (ou null). */
 export function parseMediaChoice(kind, input) {
@@ -55,7 +66,7 @@ export function previewText(item, kind, { where = '' } = {}) {
   if (facts.length) lines.push(facts.join(' • '))
   const link = item.source === 'youtube' ? YT_SHORT + item.id : item.url
   if (link) lines.push(`🔗 ${link}`)
-  lines.push('', ...k.options.map((o, i) => `*${i + 1}.* ${o.label}`), '', '_Réponds *1* ou *2* (*0* pour annuler)._')
+  lines.push('', ...k.options.map((o, i) => `*${i + 1}.* ${o.label}`), '', '_Réponds *1*, *2* ou *3* (*0* pour annuler)._')
   return lines.join('\n')
 }
 
@@ -108,8 +119,8 @@ export function createMediaCommands(bot) {
 
   const usage = (kind) =>
     (kind === 'audio'
-      ? [`🎵 *${P}song <titre ou lien>*`, `Ex. : ${P}song bababoy`, '', "Je t'envoie la miniature, puis tu choisis :", '*1.* 🎧 MP3 (fichier)', '*2.* 🔊 Audio WhatsApp']
-      : [`🎬 *${P}video <titre ou lien>*`, `Ex. : ${P}video bababoy`, '', "Je t'envoie la miniature, puis tu choisis :", '*1.* 📁 MP4 (fichier)', '*2.* ▶️ Vidéo WhatsApp']
+      ? [`🎵 *${P}song <titre ou lien>*`, `Ex. : ${P}song bababoy`, '', "Je t'envoie la miniature, puis tu choisis :", '*1.* 🎧 MP3 (fichier)', '*2.* 🔊 Audio WhatsApp', '*3.* 📦 Les 2 (MP3 + audio WhatsApp)']
+      : [`🎬 *${P}video <titre ou lien>*`, `Ex. : ${P}video bababoy`, '', "Je t'envoie la miniature, puis tu choisis :", '*1.* 📁 MP4 (fichier)', '*2.* ▶️ Vidéo WhatsApp', '*3.* 📦 Les 2 (MP4 + vidéo WhatsApp)']
     ).join('\n')
 
   function quotedText(ctx) {
@@ -162,36 +173,45 @@ export function createMediaCommands(bot) {
     const format = parseMediaChoice(kind, a.arg)
     if (!format) {
       bot.setPending(a.pendingKey || a.menuChat, { ...a.pending })
-      return a.say('❌ Réponds *1* ou *2* (*0* pour annuler).')
+      return a.say('❌ Réponds *1*, *2* ou *3* (*0* pour annuler).')
     }
-    deliver(a.menuChat, a.pending.item, format)
+    deliver(a.menuChat, a.pending.item, format, kind)
   }
 
-  /** Télécharge, convertit et envoie (en arrière-plan, un fichier à la fois). */
-  function deliver(chat, item, format) {
+  /**
+   * Télécharge, convertit et envoie (en arrière-plan, un fichier à la fois).
+   * format « both » (choix 3) : une seule source téléchargée, puis les deux versions envoyées l'une après l'autre.
+   */
+  function deliver(chat, item, format, kind = 'audio') {
     const media = service()
     const title = item.title || 'Sans titre'
+    const both = format === 'both'
+    const what = both ? SHORT_BOTH[kind] : SHORT[format]
     const task = (async () => {
       const ahead = media.queue.size
       const status = await send(chat, {
-        text: ahead ? `⏳ *${title}* — en file d'attente (${ahead} avant).` : `⏳ *${title}* — téléchargement (${SHORT[format]})…`,
+        text: ahead ? `⏳ *${title}* — en file d'attente (${ahead} avant).` : `⏳ *${title}* — téléchargement (${what})…`,
       }).catch(() => null)
       const edit = async (text) => {
         if (status?.key) await send(chat, { text, edit: status.key }).catch(() => {})
       }
       try {
         await media.queue.run(async () => {
-          if (ahead) await edit(`⏳ *${title}* — téléchargement (${SHORT[format]})…`)
-          const job = await media.prepare(item, format, {
-            onStage: (stage) => (stage === 'convert' ? edit(`🎛️ *${title}* — conversion (${SHORT[format]})…`) : null),
-          })
+          if (ahead) await edit(`⏳ *${title}* — téléchargement (${what})…`)
+          const onStage = (stage) => (stage === 'convert' ? edit(`🎛️ *${title}* — conversion (${what})…`) : null)
+          const jobs = both ? await media.prepareMany(item, BOTH_FORMATS[kind], { onStage }) : [await media.prepare(item, format, { onStage })]
           try {
-            await edit(`📤 *${title}* — envoi (${(job.size / 1048576).toFixed(1).replace('.', ',')} Mo)…`)
-            const { content, note } = buildMediaMessage(job)
-            await send(chat, content)
-            await edit(`✅ *${title}* — ${DONE[format]}.${note ? `\n${note}` : ''}`)
+            const notes = []
+            for (const [i, job] of jobs.entries()) {
+              const part = both ? ` ${i + 1}/${jobs.length}` : ''
+              await edit(`📤 *${title}* — envoi${part} (${(job.size / 1048576).toFixed(1).replace('.', ',')} Mo)…`)
+              const { content, note } = buildMediaMessage(job)
+              await send(chat, content)
+              if (note && !notes.includes(note)) notes.push(note)
+            }
+            await edit(`✅ *${title}* — ${both ? DONE_BOTH[kind] : DONE[format]}.${notes.length ? `\n${notes.join('\n')}` : ''}`)
           } finally {
-            await job.cleanup()
+            await Promise.all(jobs.map((job) => job.cleanup()))
           }
         })
       } catch (err) {
@@ -220,7 +240,7 @@ export function createMediaCommands(bot) {
       const pending = bot.getPending(key)
       if (pending && STEP_KIND[pending.step] && pending.item?.id === preview.item.id) bot.clearPending(key)
     }
-    deliver(ctx.chat, preview.item, format)
+    deliver(ctx.chat, preview.item, format, preview.kind)
     return true
   }
 
@@ -247,7 +267,7 @@ export function createMediaCommands(bot) {
       throw new Error(`« ${item.title} » dure ${formatSeconds(item.duration)} : c'est trop long (max ${Math.round(max / 60)} min).`)
     }
     const format = kind === 'audio' ? (asFile ? 'mp3' : 'audio') : asFile ? 'mp4' : 'video'
-    deliver(chat, item, format) // en arrière-plan : file d'attente, progression et erreurs sont gérées dedans
+    deliver(chat, item, format, kind) // en arrière-plan : file d'attente, progression et erreurs sont gérées dedans
     return { title: item.title, format }
   }
 

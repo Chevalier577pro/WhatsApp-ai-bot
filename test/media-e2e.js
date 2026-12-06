@@ -158,6 +158,30 @@ await check('.video → MP4 (fichier) : H.264/AAC gardé tel quel', async () => 
   }
 })
 
+await check('.song choix 3 : une seule source → MP3 + audio WhatsApp', async () => {
+  const jobs = await media.prepareMany(item('song.m4a'), ['mp3', 'audio'])
+  try {
+    assert.deepEqual(jobs.map((j) => j.format), ['mp3', 'audio'])
+    assert.equal(jobs[0].mimetype, 'audio/mpeg')
+    assert.equal(jobs[1].mimetype, 'audio/mp4')
+    assert.notEqual(jobs[0].file, jobs[1].file)
+    assert.equal((await probe(jobs[0].file)).acodec, 'mp3')
+  } finally {
+    await jobs[0].cleanup()
+  }
+})
+
+await check('.video choix 3 : une seule source → MP4 + vidéo WhatsApp', async () => {
+  const jobs = await media.prepareMany(item('clip.mp4'), ['mp4', 'video'])
+  try {
+    assert.deepEqual(jobs.map((j) => j.format), ['mp4', 'video'])
+    assert.ok(jobs.every((j) => j.mimetype === 'video/mp4'))
+    assert.deepEqual([(await probe(jobs[1].file)).vcodec, jobs[1].width], ['h264', 640])
+  } finally {
+    await jobs[0].cleanup()
+  }
+})
+
 await check('.video → vidéo WhatsApp depuis du MPEG-4/Opus 720p : réencodé en H.264/AAC 480p', async () => {
   const job = await media.prepare(item('clip.mkv'), 'video')
   try {

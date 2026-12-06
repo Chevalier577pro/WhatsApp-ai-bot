@@ -5,6 +5,10 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 
 **Chacun héberge son propre bot** (GitHub Actions gratuit, ta propre clé NVIDIA) : ce dépôt ne contient que le bot, pas le site. L'appairage se fait uniquement sur le site ci-dessus.
 
+> 🆕 **Nouveau : `.song` et `.video` ont un choix « 3 »** → reçois **les 2 formats en même temps** (MP3 + audio WhatsApp, ou MP4 + vidéo WhatsApp), pour un seul téléchargement.
+
+**Sommaire** : [Fonctionnalités](#-fonctionnalités) · [Installation](#-installation-gratuite-en-5-étapes) · [Utilisation](#-utilisation) · [Musique et vidéos](#-musique-et-vidéos--song-et-video)
+
 ## ✨ Fonctionnalités
 
 - 🔑 **SESSION_ID** : généré sur le [site d'appairage](https://chevalier577pro.github.io/whatsapp-pairing-site) (code à 8 caractères ou QR code). Le bot se reconnecte tout seul après chaque redémarrage.
@@ -23,7 +27,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - ♾️ **Longueur illimitée par défaut** (`.tokens <n>` pour limiter) ; les longues réponses arrivent en plusieurs messages.
 - 📋 **Menu numéroté** (`.menu`, options 1 à 22 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
 - 📖 **`.help`** : toutes les commandes par thème ; **`.help <commande>`** donne le détail, des exemples et les autres noms (ex. `.help tokens`).
-- 🎵 **`.song`** et 🎬 **`.video`** : un titre (ou un lien) → miniature → choix **MP3 / audio WhatsApp** ou **MP4 / vidéo WhatsApp**. Accessibles **à tout le monde**, pas seulement à toi.
+- 🎵 **`.song`** et 🎬 **`.video`** : un titre (ou un lien) → miniature → réponds **1** (fichier MP3 / MP4), **2** (audio / vidéo WhatsApp) ou **3** (**les deux en même temps**). Accessibles **à tout le monde**, pas seulement à toi.
 - 🧠 **Choix du modèle** parmi tous les modèles NVIDIA (liste paginée, recherche, test automatique).
 - 🔒 **Commandes réservées au propriétaire** : seuls TES messages sont lus comme des commandes, sauf `.song` et `.video` (ouverts à tous).
 - 🕶️ **Mode discret** : tes commandes sont effacées et les réponses arrivent dans ta discussion « Moi ».
@@ -166,8 +170,8 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 | `.reflexion on/off` | Mode réflexion (modèles compatibles) |
 | `.vision on/off` · `.vision <modèle>` | L'IA regarde les images reçues · modèle de vision utilisé |
 | `.reglages` · `.reinit` | Voir · remettre par défaut les réglages |
-| `.song <titre ou lien>` | Miniature de la musique, puis **1** = MP3 (fichier) · **2** = audio WhatsApp |
-| `.video <titre ou lien>` | Miniature de la vidéo, puis **1** = MP4 (fichier) · **2** = vidéo WhatsApp |
+| `.song <titre ou lien>` | Miniature de la musique, puis **1** = MP3 (fichier) · **2** = audio WhatsApp · **3** = les deux |
+| `.video <titre ou lien>` | Miniature de la vidéo, puis **1** = MP4 (fichier) · **2** = vidéo WhatsApp · **3** = les deux |
 | `.statut` · `.session` · `.ping` | Statut du bot · ton SESSION_ID · test de vie |
 
 ### `.ai`, `.meai` et `.aai`
@@ -254,10 +258,17 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 ```
 
 1. Le bot cherche sur YouTube et t'envoie la **miniature** (titre, chaîne, durée, lien).
-2. Tu réponds **1** ou **2** (directement, ou en citant la miniature) :
-   - `.song` → **1** MP3 (fichier, avec pochette et titre) · **2** audio WhatsApp (lecteur audio dans la discussion)
-   - `.video` → **1** MP4 (fichier) · **2** vidéo WhatsApp (lecture directe, 480p max)
-3. Un message de suivi montre l'avancée : ⏳ téléchargement → 🎛️ conversion → 📤 envoi → ✅.
+2. Tu réponds **1**, **2** ou **3** (directement, ou en citant la miniature) :
+
+| Commande | **1** | **2** | **3** 🆕 |
+|---|---|---|---|
+| `.song` | 🎧 **MP3** (fichier, avec pochette et titre) | 🔊 **Audio WhatsApp** (lecteur dans la discussion) | 📦 **Les 2** : MP3 puis audio WhatsApp |
+| `.video` | 📁 **MP4** (fichier) | ▶️ **Vidéo WhatsApp** (lecture directe, 480p max) | 📦 **Les 2** : MP4 puis vidéo WhatsApp |
+
+   **0** annule. Tu peux aussi écrire le choix en toutes lettres : `mp3`, `audio`, `mp4`, `video`, `les 2`, `les deux`, `both`…
+3. Un message de suivi montre l'avancée : ⏳ téléchargement → 🎛️ conversion → 📤 envoi (1/2, 2/2 avec le choix 3) → ✅.
+
+> 📦 **Choix 3 = les 2 en même temps** : la source n'est téléchargée qu'**une seule fois**, puis le bot t'envoie les deux versions l'une après l'autre (pas de double attente, pas de double consommation). Pratique pour garder le fichier **et** l'écouter / le regarder directement dans WhatsApp.
 
 - Marche aussi avec un **lien** (YouTube et la plupart des sites gérés par yt-dlp : TikTok, Instagram, SoundCloud…) ou en **citant** un message qui contient le titre.
 - **0** annule ; un message normal ferme le choix. Les téléchargements passent un par un (file d'attente).
@@ -324,7 +335,7 @@ npm start
 ```
 
 Sans MongoDB, les données sont enregistrées dans le dossier `data/`. ⚠️ Le même SESSION_ID ne peut tourner qu'à un seul endroit (GitHub Actions ou ton PC, pas les deux).
-Les tests hors ligne se lancent avec `npm test`.
+Les tests hors ligne se lancent avec `npm test` ; le test complet `.song`/`.video` (vrais yt-dlp + ffmpeg, sans internet) avec `node test/media-e2e.js`.
 
 ## 😴 Garder le bot éveillé (GitHub Actions)
 
@@ -345,6 +356,7 @@ Si le bot semble arrêté : onglet **Actions** → vérifie qu'un run « Héberg
 | Réglages perdus après un redémarrage | Normal sans base de données : le disque de GitHub Actions est effacé à chaque run (~6 h). Réactive `.ai` / `.meai` / `.aai`, ou ajoute `MONGODB_URI` pour tout garder. |
 | `.song`/`.video` : « YouTube bloque le serveur » ou « cookies expirés » | Envoie un `cookies.txt` exporté en **fenêtre privée** avec la légende `.ytcookies` (voir « Musique et vidéos »). Ajoute `MONGODB_URI` pour que les cookies renouvelés survivent aux redémarrages. |
 | `.song`/`.video` : « Aucun format » ou erreur 403 | yt-dlp se met à jour tout seul chaque jour ; relance le workflow (annule le run puis *Run workflow*) pour forcer la dernière version. |
+| `.song`/`.video` : le choix « 3 » n'envoie qu'un seul fichier | Une des deux versions a échoué (taille, durée, ffmpeg absent) : le bot l'indique dans le message de suivi. Au-delà de 64 Mo, l'audio / la vidéo WhatsApp part en fichier. |
 | Fichier trop lourd ou trop long | Augmente `MEDIA_MAX_MB`, `SONG_MAX_MINUTES` ou `VIDEO_MAX_MINUTES`. |
 
 ## 📁 Structure du projet
@@ -361,9 +373,12 @@ src/
 ├── storage/       stockage fichier ou MongoDB
 ├── media/         .song / .video : recherche YouTube, yt-dlp, ffmpeg
 └── utils/         petits outils (numéros, cache)
-scripts/           téléchargement de yt-dlp (npm install)
+scripts/           téléchargement de yt-dlp (npm install) et hôte GitHub Actions
+.github/workflows/ workflow « Bot WhatsApp (24h/24) »
 test/smoke.js      tests hors ligne (npm test)
-test/media-e2e.js  test complet .song/.video avec les vrais outils
+test/features.js   tests des nouveautés (IA, programmation…)
+test/ytauth.js     tests des cookies YouTube
+test/media-e2e.js  test complet .song/.video (choix 1, 2 et 3) avec les vrais outils : node test/media-e2e.js
 ```
 
 ## ⚠️ Avertissement

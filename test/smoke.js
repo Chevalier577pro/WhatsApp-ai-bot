@@ -995,15 +995,19 @@ await test('Musique/vidéo : choix 1/2, légende de la miniature et message What
   assert.equal(parseMediaChoice('video', '1'), 'mp4')
   assert.equal(parseMediaChoice('video', '2.'), 'video')
   assert.equal(parseMediaChoice('video', 'Vidéo'), 'video')
-  assert.equal(parseMediaChoice('video', '3'), null)
+  assert.equal(parseMediaChoice('audio', '3'), 'both')
+  assert.equal(parseMediaChoice('video', ' 3. '), 'both')
+  assert.equal(parseMediaChoice('audio', 'les 2'), 'both')
+  assert.equal(parseMediaChoice('video', 'Les deux'), 'both')
+  assert.equal(parseMediaChoice('video', '4'), null)
   assert.equal(parseMediaChoice('audio', 'salut'), null)
   const item = { id: 'abcdefghijk', source: 'youtube', url: 'https://www.youtube.com/watch?v=abcdefghijk', title: 'Bababoy', channel: 'Bababoy', duration: 225, views: '1 M de vues' }
   const audioCaption = previewText(item, 'audio')
   assert.match(audioCaption, /🎵 \*Bababoy\*/)
   assert.match(audioCaption, /⏱️ 3:45/)
   assert.match(audioCaption, /youtu\.be\/abcdefghijk/)
-  assert.match(audioCaption, /\*1\.\* 🎧 MP3 \(fichier\)\n\*2\.\* 🔊 Audio WhatsApp/)
-  assert.match(previewText(item, 'video'), /\*1\.\* 📁 MP4 \(fichier\)\n\*2\.\* ▶️ Vidéo WhatsApp/)
+  assert.match(audioCaption, /\*1\.\* 🎧 MP3 \(fichier\)\n\*2\.\* 🔊 Audio WhatsApp\n\*3\.\* 📦 Les 2 \(MP3 \+ audio WhatsApp\)/)
+  assert.match(previewText(item, 'video'), /\*1\.\* 📁 MP4 \(fichier\)\n\*2\.\* ▶️ Vidéo WhatsApp\n\*3\.\* 📦 Les 2 \(MP4 \+ vidéo WhatsApp\)/)
   const job = { file: '/tmp/x', fileName: 'Bababoy.mp3', mimetype: 'audio/mpeg', size: 1000, seconds: 225, width: 854, height: 480, title: 'Bababoy', thumb: null }
   const mp3 = buildMediaMessage({ ...job, format: 'mp3' }).content
   assert.deepEqual([mp3.document.url, mp3.mimetype, mp3.fileName], ['/tmp/x', 'audio/mpeg', 'Bababoy.mp3'])
@@ -1037,6 +1041,14 @@ class FakeMedia {
 
   async thumbnail() {
     return { image: Buffer.from('fake-jpeg'), small: Buffer.from('fake-small') }
+  }
+
+  async prepareMany(item, formats, { onStage } = {}) {
+    const jobs = []
+    for (const format of formats) jobs.push(await this.prepare(item, format, { onStage }))
+    this.manyCalls = (this.manyCalls || 0) + 1
+    const cleanups = jobs.map((j) => j.cleanup)
+    return jobs.map((j) => ({ ...j, cleanup: async () => cleanups[0]() }))
   }
 
   async prepare(item, format, { onStage } = {}) {
@@ -1091,7 +1103,7 @@ await test('Bot : .song bababoy → miniature, « 1 » = MP3 (fichier), « 2 » 
   assert.ok(Buffer.isBuffer(preview.content.image), 'la miniature doit être envoyée en image')
   assert.match(preview.content.caption, /Bababoy/)
   assert.match(preview.content.caption, /\*1\.\* 🎧 MP3 \(fichier\)/)
-  assert.match(preview.content.caption, /\*2\.\* 🔊 Audio WhatsApp/)
+  assert.match(preview.content.caption, /\*2\.\* 🔊 Audio WhatsApp\n\*3\.\* 📦 Les 2 \(MP3 \+ audio WhatsApp\)/)
   assert.equal(bot.getPending(self)?.step, 'song')
 
   // « 1 » → MP3 envoyé en fichier
@@ -1121,13 +1133,27 @@ await test('Bot : .song bababoy → miniature, « 1 » = MP3 (fichier), « 2 » 
 
   // mauvais choix : on redemande ; « 0 » annule
   await up(incoming(self, '.song bababoy', { fromMe: true }))
-  await up(incoming(self, '3', { fromMe: true }))
-  assert.match(wa.sent.at(-1).text, /Réponds \*1\* ou \*2\*/)
+  await up(incoming(self, '4', { fromMe: true }))
+  assert.match(wa.sent.at(-1).text, /Réponds \*1\*, \*2\* ou \*3\*/)
   assert.equal(bot.getPending(self)?.step, 'song')
   await up(incoming(self, '0', { fromMe: true }))
   assert.match(wa.sent.at(-1).text, /Annulé/)
   assert.deepEqual(media.prepared, ['mp3', 'audio'])
   assert.equal(media.cleaned, 2, 'les fichiers temporaires sont supprimés')
+
+  // .song puis « 3 » → les deux (MP3 en fichier puis audio WhatsApp), une seule préparation
+  await up(incoming(self, '.song bababoy', { fromMe: true }))
+  n = wa.sent.length
+  await up(incoming(self, '3', { fromMe: true }))
+  await bot.commands.mediaIdle()
+  const both = wa.sent.slice(n)
+  const iDoc = both.findIndex((s) => s.content?.document)
+  const iAudio = both.findIndex((s) => s.content?.audio)
+  assert.ok(iDoc >= 0 && iAudio > iDoc, 'MP3 (fichier) puis audio WhatsApp')
+  assert.equal(media.manyCalls, 1)
+  assert.deepEqual(media.prepared, ['mp3', 'audio', 'mp3', 'audio'])
+  assert.ok(both.some((s) => s.content?.edit && /MP3 et audio WhatsApp envoyés/.test(s.text)), 'suivi final')
+  assert.equal(bot.getPending(self), null)
 
   // .help et .statut mentionnent la fonction
   await up(incoming(self, '.help', { fromMe: true }))
@@ -1164,7 +1190,7 @@ await test('Bot : .video en mode discret, message normal, réponse en citant la 
   assert.equal(preview.jid, self)
   assert.match(preview.content.caption, /📍/)
   assert.match(preview.content.caption, /\*1\.\* 📁 MP4 \(fichier\)/)
-  assert.match(preview.content.caption, /\*2\.\* ▶️ Vidéo WhatsApp/)
+  assert.match(preview.content.caption, /\*2\.\* ▶️ Vidéo WhatsApp\n\*3\.\* 📦 Les 2 \(MP4 \+ vidéo WhatsApp\)/)
   assert.equal(bot.getPending(self)?.step, 'video')
 
   // un message normal ferme le choix sans rien télécharger
@@ -1182,6 +1208,14 @@ await test('Bot : .video en mode discret, message normal, réponse en citant la 
   assert.equal(video.content.mimetype, 'video/mp4')
   assert.deepEqual([video.content.width, video.content.height], [854, 480])
   assert.deepEqual(media.prepared, ['video'])
+
+  // « 3 » en citant la miniature → MP4 (fichier) + vidéo WhatsApp
+  n = wa.sent.length
+  await up(quoteReply('3', previewId, { imageMessage: { caption: preview.content.caption } }))
+  await bot.commands.mediaIdle()
+  const sent3 = wa.sent.slice(n)
+  assert.ok(sent3.some((s) => s.content?.document) && sent3.some((s) => s.content?.video), 'MP4 + vidéo WhatsApp envoyés')
+  assert.deepEqual(media.prepared, ['video', 'mp4', 'video'])
 
   // .video en citant un message : le texte cité sert de recherche
   await up(quoteReply('.video', 'AUTRE1', { conversation: 'bababoy remix' }))
