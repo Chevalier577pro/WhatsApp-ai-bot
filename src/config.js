@@ -75,6 +75,7 @@ export const config = Object.freeze({
     ffmpegPath: env('FFMPEG_PATH'),
     cookies: env('YT_COOKIES'),
     cookiesFile: env('YT_COOKIES_FILE'),
+    cookiesMode: env('YT_COOKIES_MODE', 'auto').toLowerCase() === 'always' ? 'always' : 'auto',
     songMaxMinutes: Math.max(1, int('SONG_MAX_MINUTES', 30)),
     videoMaxMinutes: Math.max(1, int('VIDEO_MAX_MINUTES', 15)),
     videoMaxHeight: Math.max(144, int('VIDEO_MAX_HEIGHT', 480)),

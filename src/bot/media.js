@@ -90,10 +90,21 @@ export function createMediaCommands(bot) {
   const running = new Set()
   const pendingKey = (ctx) => `public:${ctx?.chat || ''}${ctx?.isGroup ? `#${ctx?.key?.participant || ''}` : ''}`
   const send = (chat, content, options) => bot.wa.send(chat, content, options)
-  const service = () => {
-    if (!bot.media) bot.media = new MediaService({ options: bot.config?.media, log: bot.log })
-    return bot.media
+  /** Alerte « cookies YouTube expirés » : envoyée dans ta discussion « Moi ». */
+  const wireAlerts = (media) => {
+    if (!media?.setAlert || media._alertWired) return media
+    media._alertWired = true
+    media.setAlert(async (text) => {
+      const self = bot.wa.selfJid?.()
+      if (self) await send(self, { text })
+    })
+    return media
   }
+  const service = () => {
+    if (!bot.media) bot.media = new MediaService({ options: bot.config?.media, log: bot.log, kv: bot.kv })
+    return wireAlerts(bot.media)
+  }
+  wireAlerts(bot.media)
 
   const usage = (kind) =>
     (kind === 'audio'
@@ -243,8 +254,89 @@ export function createMediaCommands(bot) {
   const song = (a) => request(a, 'audio')
   const video = (a) => request(a, 'video')
 
+  // ── .ytcookies : connexion du compte YouTube (cookies), sans passer par GitHub ──
+
+  const fmtDate = (ms) =>
+    new Date(ms).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: bot.config?.timeZone || 'Europe/Paris' })
+
+  function cookiesGuide() {
+    return [
+      '*Comment connecter ton compte (méthode qui tient dans le temps) :*',
+      '1️⃣ Ouvre une *fenêtre de navigation privée* et connecte-toi à YouTube (compte secondaire conseillé).',
+      '2️⃣ Dans *ce même onglet*, va sur https://www.youtube.com/robots.txt (ça empêche YouTube de renouveler la session dans le navigateur).',
+      '3️⃣ Exporte les cookies *youtube.com* avec une extension (« Get cookies.txt LOCALLY »), puis *ferme la fenêtre privée* sans jamais la rouvrir.',
+      `4️⃣ Envoie le fichier *cookies.txt* ici avec la légende *${P}ytcookies*.`,
+      '',
+      `_${P}ytcookies test_ : tester • _${P}ytcookies reset_ : supprimer`,
+    ].join('\n')
+  }
+
+  function cookiesStatus(media) {
+    const d = media.auth?.describe?.() || { state: 'none' }
+    if (d.state === 'none') return ['🔓 *Aucun compte YouTube connecté.*', '.song / .video marchent sans compte tant que YouTube ne bloque pas le serveur.']
+    const lines = [
+      d.state === 'ok' ? '🔐 *Compte YouTube connecté ✅*' : '🔐 *Compte YouTube : session expirée ⚠️*',
+      d.state === 'invalid' ? `YouTube a fermé la session${d.invalidAt ? ` le ${fmtDate(d.invalidAt)}` : ''} : envoie un nouveau fichier.` : '',
+      d.updatedAt ? `🔄 Dernier renouvellement automatique : ${fmtDate(d.updatedAt)}` : '',
+      d.expiresAt && d.state === 'ok' ? `📅 Cookies valables jusqu'au ${fmtDate(d.expiresAt)} (renouvelés tout seuls à l'usage)` : '',
+      d.persistent ? '💾 Sauvegarde : MongoDB ✅ (survit aux redémarrages)' : "💾 Sauvegarde : fichier local ⚠️ (effacé à chaque run GitHub Actions : ajoute MONGODB_URI pour que ça tienne)",
+    ]
+    return lines.filter(Boolean)
+  }
+
+  async function ytCookies(a) {
+    const media = service()
+    if (!media.auth) return a.say('⚙️ Cette version du bot ne gère pas les cookies YouTube.')
+    const arg = String(a.arg || '').trim()
+    const forget = () => {
+      if (a.ctx?.chat && a.ctx?.key) Promise.resolve().then(() => bot.wa.deleteForEveryone(a.ctx.chat, a.ctx.key)).catch(() => {})
+    }
+    if (/^(reset|supprimer|delete|clear|off|d[ée]connecter|logout)$/i.test(arg)) {
+      await media.auth.clear()
+      return a.say('🗑️ Compte YouTube déconnecté : les cookies ont été supprimés.')
+    }
+    if (/^(test|check|v[ée]rifier|verifier)$/i.test(arg)) {
+      await a.say('🔎 Test des cookies en cours…')
+      try {
+        const r = await media.checkCookies()
+        return a.say(`${r.ok ? '✅' : '⚠️'} ${r.message}\n\n${cookiesStatus(media).join('\n')}`)
+      } catch (err) {
+        return a.say(`❌ ${userMessage(err)}`)
+      }
+    }
+
+    // Import : fichier joint (cookies.txt) ou cookies collés dans le message
+    let text = ''
+    if (a.ctx?.content?.type === 'documentMessage') {
+      try {
+        const file = await bot.readAttachmentFile(a.ctx)
+        text = file?.text || ''
+        if (!text) return a.say(`❌ Je n'ai pas pu lire ce fichier${file?.error ? ` : ${file.error}` : ''}.`)
+      } catch (err) {
+        return a.say(`❌ Impossible de lire ce fichier : ${err?.message || err}`)
+      }
+    } else if (arg.length > 60) {
+      text = arg
+    }
+    if (!text) return a.say([...cookiesStatus(media), '', cookiesGuide()].join('\n'))
+
+    try {
+      const info = await media.auth.setCookies(text, 'whatsapp')
+      forget() // le fichier donne accès à ton compte : on l'efface de la discussion
+      const lines = ['✅ *Compte YouTube connecté.*', `${info.loginCount} cookies de connexion détectés${info.expiresAt ? ` • valables jusqu'au ${fmtDate(info.expiresAt)}` : ''}.`, '🧹 Ton message avec les cookies a été effacé de la discussion.']
+      await a.say(lines.join('\n'))
+      const r = await media.checkCookies().catch((err) => ({ ok: false, message: userMessage(err) }))
+      return a.say(r.ok ? '🔎 Test réussi : YouTube accepte ces cookies ✅' : `🔎 Test : ${r.message}\n_(si c'est un blocage temporaire, réessaie .song plus tard ; sinon refais l'export en fenêtre privée)_`)
+    } catch (err) {
+      return a.say(`❌ ${err?.message || err}\n\n${cookiesGuide()}`)
+    }
+  }
+
   return {
     COMMANDS: { song, musique: song, music: song, chanson: song, play: song, video, 'vidéo': video, vid: video, clip: video },
+    // Réservées au propriétaire (jamais ouvertes aux contacts : elles touchent à ton compte YouTube)
+    OWNER_COMMANDS: { ytcookies: ytCookies, ytlogin: ytCookies, cookies: ytCookies },
+    ytCookies,
     STEPS: { song: (a) => choose(a, 'audio'), video: (a) => choose(a, 'video') },
     isStep: (step) => Object.hasOwn(STEP_KIND, step || ''),
     accepts: (pending, input) => !!parseMediaChoice(STEP_KIND[pending?.step], input),

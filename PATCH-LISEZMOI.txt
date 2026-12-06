@@ -1,0 +1,22 @@
+PATCH — Connexion YouTube permanente pour .song / .video
+=========================================================
+
+Installation (30 secondes)
+  1. Dézippe ce fichier À LA RACINE de ton dépôt WhatsApp-ai-bot (accepte de remplacer les fichiers).
+  2. git add -A && git commit -m "YouTube : cookies auto-renouvelés + .ytcookies" && git push
+     (ou : git apply youtube-auth.patch, au choix — le .patch contient exactement les mêmes changements)
+  3. Relance le workflow (annule le run en cours puis "Run workflow").
+  4. Dans WhatsApp (discussion "Moi") envoie : .ytcookies   → le bot t'explique la suite.
+
+Fichiers modifiés / ajoutés
+  + src/media/ytauth.js        NOUVEAU : coffre de cookies (renouvellement, sauvegarde, détection, alerte)
+  + test/ytauth.js             NOUVEAU : 15 tests (faux yt-dlp qui simule YouTube)
+  ~ src/media/youtube.js       stratégie sans/avec cookies, test toutes les 12 h, messages d'erreur
+  ~ src/bot/media.js           commande .ytcookies (aussi .ytlogin / .cookies), alerte dans "Moi"
+  ~ src/bot/commands.js        commande réservée au propriétaire + aide
+  ~ src/config.js, src/index.js, .github/workflows/bot.yml   YT_COOKIES_MODE, accès au stockage
+  ~ README.md, .env.example, package.json (npm test), test/smoke.js (message d'erreur mis à jour)
+
+Important : mets MONGODB_URI (gratuit, voir README) pour que les cookies renouvelés survivent
+aux redémarrages de GitHub Actions. Sans base de données, le bot marche mais repart du
+cookies.txt envoyé à chaque nouveau run.

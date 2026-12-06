@@ -41,7 +41,7 @@ async function main() {
   const client = new NvidiaClient({ apiKey: config.nvidiaApiKey, baseUrl: config.nvidiaBaseUrl, log: logger })
   if (!client.configured) logger.warn('⚠️ NVIDIA_API_KEY manquante : le bot ne pourra pas répondre.')
   const ai = new AIEngine({ client, settings, timeZone: config.timeZone })
-  const media = new MediaService({ options: config.media, log: logger })
+  const media = new MediaService({ options: config.media, log: logger, kv })
   const bot = new Bot({ wa, kv, settings, ai, config, log: logger, media })
   bot.attach()
   // .song / .video : prépare yt-dlp et ffmpeg en arrière-plan (téléchargés au besoin)

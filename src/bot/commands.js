@@ -753,6 +753,7 @@ export function createCommands(bot) {
     { cat: 'reglages', cmd: 'reinit', short: 'remettre les réglages par défaut', detail: 'Les discussions actives sont conservées.' },
     { cat: 'media', cmd: 'song', args: '<titre ou lien>', short: 'musique : MP3 (fichier) ou audio WhatsApp', detail: 'Envoie la miniature, puis réponds *1* (MP3 en fichier) ou *2* (audio WhatsApp). Tes contacts peuvent aussi l’utiliser.', examples: ['song bababoy'] },
     { cat: 'media', cmd: 'video', args: '<titre ou lien>', short: 'vidéo : MP4 (fichier) ou vidéo WhatsApp', detail: 'Envoie la miniature, puis réponds *1* (MP4 en fichier) ou *2* (vidéo WhatsApp). Tes contacts peuvent aussi l’utiliser.', examples: ['video daft punk around the world'] },
+    { cat: 'media', cmd: 'ytcookies', args: '[test/reset]', short: 'connecter ton compte YouTube (cookies) pour .song/.video', detail: "Si YouTube bloque le serveur (« confirme que tu n'es pas un robot »), connecte ton compte : envoie un *cookies.txt* ici avec la légende .ytcookies (exporté depuis une fenêtre privée). Les cookies sont ensuite renouvelés et sauvegardés automatiquement, testés toutes les 12 h, et tu es prévenu s'ils expirent. *test* vérifie, *reset* déconnecte.", examples: ['ytcookies', 'ytcookies test', 'ytcookies reset'] },
     { cat: 'prog', cmd: 'program', args: '[numéro]', short: 'programmer un message à une heure précise', detail: "Le bot te demande le message, puis l'heure (ex : 16h30, demain 9h, dans 2h, vendredi 18h, 25/12 à 10h). Il l'envoie tout seul à l'heure dite, dans la discussion. Toi seul peux ajouter un numéro pour écrire à quelqu'un d'autre.", examples: ['program', 'program +33612345678'] },
     { cat: 'prog', cmd: 'programai', args: '[numéro]', short: "programmer une réponse de l'IA à une heure précise", detail: "Comme .program, mais tu donnes une consigne ou une demande : à l'heure dite, l'IA rédige elle-même sa réponse (ou lance une commande) et l'envoie.", examples: ['programai', 'programai +33612345678'] },
     { cat: 'prog', cmd: 'programs', short: 'voir les programmations en attente' },
@@ -1313,6 +1314,7 @@ export function createCommands(bot) {
     factory: factoryReset,
     ping,
     ...mediaCmds.COMMANDS,
+    ...mediaCmds.OWNER_COMMANDS,
   }
 
   async function run(ctx) {
@@ -1413,7 +1415,7 @@ export function createCommands(bot) {
   // ---------- commandes lancées par l'IA ----------
 
   // Pour toi : tout sauf ce qui est interactif ou sensible. Pour un contact : .song, .video et les petits outils sans danger.
-  const OWNER_AI_BLOCKED = new Set([menu, session, factoryReset, stopAll, programCmd, programAiCmd])
+  const OWNER_AI_BLOCKED = new Set([menu, session, factoryReset, stopAll, programCmd, programAiCmd, mediaCmds.ytCookies])
   const GUEST_AI_ALLOWED = new Set([songFn, videoFn, calcCmd, deCmd, pileCmd, ballCmd, choixCmd, citationCmd, heureCmd])
 
   function canExec(name, perm) {

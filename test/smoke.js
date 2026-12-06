@@ -980,7 +980,7 @@ await test("Musique/vidéo : cookies, analyse ffmpeg et messages d'erreur", () =
   const cover = parseProbe('  Stream #0:0: Audio: mp3 (mp3float), 44100 Hz\n  Stream #0:1: Video: mjpeg (Baseline), yuvj420p(pc), 480x360, 90k tbr (attached pic)')
   assert.equal(cover.acodec, 'mp3')
   assert.equal(cover.vcodec, null, "la pochette n'est pas une vidéo")
-  assert.match(explainError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"), /YT_COOKIES/)
+  assert.match(explainError("ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"), /\.ytcookies/)
   assert.match(explainError('ERROR: [youtube] abc: Sign in to confirm your age'), /âge/)
   assert.match(explainError('ERROR: [youtube] abc: Video unavailable. This video has been removed'), /indisponible/)
   assert.match(explainError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access"), /privée/)

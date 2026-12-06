@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { YtAuth, COOKIES_INVALID_RE, decodeCookies, normalizeCookies } from './ytauth.js'
 import { ROOT_DIR, localYtdlpPath, installYtdlp, commandVersion, findFfmpeg, runProcess, splitArgs } from './tools.js'
 
 /**
@@ -20,12 +21,20 @@ const JOBS_DIR = path.join(os.tmpdir(), 'wa-bot-media')
 const DAY = 24 * 60 * 60_000
 const DOWNLOAD_TIMEOUT = 15 * 60_000
 const CONVERT_TIMEOUT = 20 * 60_000
+const CHECK_EVERY = 12 * 60 * 60_000 // test de validité des cookies
+const ANON_BLOCKED_FOR = 30 * 60_000 // après un blocage « robot », on passe d'abord par les cookies pendant 30 min
+const CHECK_VIDEO = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'
+const BOT_RE = /confirm you.?re not a bot|sign in to confirm|not a robot|HTTP Error 429|Too Many Requests/i
+/** Erreurs qui viennent de la vidéo elle-même : réessayer autrement ne servirait à rien. */
+const VIDEO_ERROR_RE =
+  /private video|vidéo privée|members.?only|join this channel|not available in your country|blocked it in your country|geo.?restrict|video unavailable|has been removed|no longer available|terminated|does not exist|does not pass filter|is live|live event|premieres? in/i
 
 const DEFAULTS = {
   ytdlpPath: '',
   ffmpegPath: '',
   cookies: '',
   cookiesFile: '',
+  cookiesMode: 'auto', // auto : sans cookies d'abord, avec seulement si YouTube bloque • always : toujours avec
   songMaxMinutes: 30,
   videoMaxMinutes: 15,
   videoMaxHeight: 480,
@@ -322,10 +331,13 @@ export function lastErrorLine(text) {
 export function explainError(input) {
   const text = String(input || '')
   if (/confirm your age|age.?restricted|inappropriate for some users/i.test(text)) {
-    return "🔞 Vidéo soumise à une limite d'âge : il faut les cookies d'un compte YouTube adulte (voir le README)."
+    return "🔞 Vidéo soumise à une limite d'âge : il faut connecter un compte YouTube adulte avec la commande .ytcookies."
   }
-  if (/confirm you.?re not a bot|sign in to confirm|not a robot|HTTP Error 429|Too Many Requests/i.test(text)) {
-    return "🤖 YouTube bloque le serveur (« confirme que tu n'es pas un robot »). Ajoute tes cookies YouTube (variable YT_COOKIES ou fichier secret cookies.txt, voir le README) puis réessaie."
+  if (COOKIES_INVALID_RE.test(text)) {
+    return "🔐 Les cookies YouTube ont expiré (YouTube les a renouvelés). Envoie un nouveau cookies.txt dans WhatsApp avec la légende .ytcookies (voir .ytcookies pour la méthode qui tient dans le temps)."
+  }
+  if (BOT_RE.test(text)) {
+    return "🤖 YouTube bloque le serveur (« confirme que tu n'es pas un robot »). Connecte ton compte avec la commande .ytcookies (cookies exportés depuis une fenêtre privée), puis réessaie."
   }
   if (/private video|vidéo privée/i.test(text)) return '🔒 Cette vidéo est privée.'
   if (/members.?only|join this channel/i.test(text)) return '🔒 Vidéo réservée aux membres de la chaîne.'
@@ -342,7 +354,7 @@ export function explainError(input) {
     return '🎞️ Aucun format téléchargeable pour cette vidéo. Réessaie plus tard (yt-dlp se met à jour tout seul).'
   }
   if (/HTTP Error 403|Forbidden/i.test(text)) {
-    return '⛔ YouTube a refusé le téléchargement (403). Réessaie dans un moment ; si ça continue, ajoute des cookies (voir le README).'
+    return '⛔ YouTube a refusé le téléchargement (403). Réessaie dans un moment ; si ça continue, connecte ton compte avec .ytcookies.'
   }
   if (/ENOSPC|No space left/i.test(text)) return '💾 Plus de place sur le disque du serveur.'
   if (/timed? ?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|getaddrinfo|ENOTFOUND|Unable to download|fetch failed/i.test(text)) {
@@ -360,36 +372,7 @@ export function userMessage(err) {
   return explainError(err?.stderr || err?.message || String(err))
 }
 
-/** Cookies YouTube : texte Netscape brut ou encodé en base64 (pratique pour une variable d'environnement). */
-export function decodeCookies(value) {
-  let s = String(value || '').trim()
-  if (!s) return null
-  const looksLikeCookies = (x) => /\t|# ?Netscape|# ?HTTP Cookie File|youtube\.com/i.test(x)
-  if (!looksLikeCookies(s)) {
-    try {
-      const decoded = Buffer.from(s.replace(/\s+/g, ''), 'base64').toString('utf8')
-      if (looksLikeCookies(decoded)) s = decoded
-    } catch {}
-  }
-  if (!s.includes('\n')) s = s.replace(/\\n/g, '\n').replace(/\\t/g, '\t')
-  return looksLikeCookies(s) ? normalizeCookies(s) : null
-}
-
-/** Répare un fichier cookies.txt (tabulations remplacées par des espaces, en-tête manquant…). */
-export function normalizeCookies(text) {
-  const lines = String(text || '')
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => {
-      const l = line.trim()
-      if (!l || (l.startsWith('#') && !l.startsWith('#HttpOnly_')) || l.includes('\t')) return l
-      const parts = l.split(/\s+/)
-      return parts.length >= 7 ? [...parts.slice(0, 6), parts.slice(6).join(' ')].join('\t') : l
-    })
-  let out = lines.join('\n').trim()
-  if (!/^# (Netscape )?HTTP Cookie File/im.test(out)) out = `# Netscape HTTP Cookie File\n${out}`
-  return `${out}\n`
-}
+export { decodeCookies, normalizeCookies }
 
 function isJpeg(buf) {
   return Buffer.isBuffer(buf) && buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8
@@ -424,7 +407,7 @@ const toMb = (bytes) => (bytes / 1024 / 1024).toFixed(1).replace('.', ',')
 // ─────────────────────────────── Service ───────────────────────────────
 
 export class MediaService {
-  constructor({ options = {}, log, fetchImpl } = {}) {
+  constructor({ options = {}, log, fetchImpl, kv } = {}) {
     const given = Object.fromEntries(Object.entries(options || {}).filter(([, v]) => v !== undefined && v !== null && v !== ''))
     this.opts = { ...DEFAULTS, ...given }
     this.log = log || silentLog
@@ -434,8 +417,20 @@ export class MediaService {
     this.thumbs = new Map()
     this._ytdlp = null
     this._ffmpeg = null
-    this._cookies = undefined
     this._timer = null
+    this._checkTimer = null
+    this.anonBlockedAt = 0
+    this.auth = new YtAuth({
+      kv,
+      log: this.log,
+      dir: JOBS_DIR,
+      seeds: { cookies: this.opts.cookies, cookiesFile: this.opts.cookiesFile },
+    })
+  }
+
+  /** Message envoyé au propriétaire quand les cookies meurent (branché par le bot). */
+  setAlert(fn) {
+    this.auth.onAlert = fn
   }
 
   maxSeconds(kind) {
@@ -445,7 +440,9 @@ export class MediaService {
   /** Prépare les outils en arrière-plan (au démarrage du bot). */
   async warmup() {
     await this.cleanStale()
-    if (await this.cookiesFile().catch(() => null)) this.log.info('Cookies YouTube chargés')
+    await this.auth.load().catch((err) => this.log.warn({ err: err?.message }, 'Cookies YouTube illisibles'))
+    if (this.auth.state === 'ok') this.log.info('Cookies YouTube chargés')
+    else if (this.auth.state === 'invalid') this.log.warn('Cookies YouTube périmés : renvoie un cookies.txt avec .ytcookies')
     const [y, f] = await Promise.allSettled([this.ytdlp(), this.ffmpeg()])
     if (y.status === 'fulfilled') this.log.info({ version: y.value.version }, 'yt-dlp prêt')
     else this.log.warn({ err: y.reason?.detail || y.reason?.message }, 'yt-dlp indisponible pour le moment')
@@ -502,6 +499,12 @@ export class MediaService {
     this._timer = setInterval(tick, DAY)
     this._timer.unref?.()
     setTimeout(tick, 10 * 60_000).unref?.()
+    // Test des cookies : au démarrage (2 min) puis toutes les 12 h → alerte AVANT qu'un .song échoue.
+    const check = () =>
+      this.queue.run(() => this.checkCookies()).catch((err) => this.log.warn({ err: err?.message }, 'Test des cookies YouTube impossible'))
+    this._checkTimer = setInterval(check, CHECK_EVERY)
+    this._checkTimer.unref?.()
+    setTimeout(check, 2 * 60_000).unref?.()
   }
 
   async update() {
@@ -517,47 +520,85 @@ export class MediaService {
   statusText() {
     const y = this.state.ytdlp ? `yt-dlp ${this.state.ytdlp.version} ✅` : this.state.error ? 'yt-dlp ❌' : 'yt-dlp ⏳'
     const f = this.state.ffmpeg ? 'ffmpeg ✅' : this.state.ffmpeg === null ? 'ffmpeg ❌' : 'ffmpeg ⏳'
-    const c = this._cookies ? ' • cookies YouTube ✅' : ''
+    const c = { ok: ' • cookies YouTube ✅', invalid: ' • cookies YouTube ⚠️ expirés (.ytcookies)' }[this.auth.state] || ''
     const q = this.queue.size ? ` • ${this.queue.size} en cours` : ''
     return `${y} • ${f}${c}${q}`
   }
 
-  async cookiesFile() {
-    if (this._cookies !== undefined) return this._cookies
-    let text = null
-    for (const file of [this.opts.cookiesFile, '/etc/secrets/cookies.txt', path.join(ROOT_DIR, 'cookies.txt')]) {
-      if (!file) continue
-      try {
-        const content = await fsp.readFile(file, 'utf8')
-        if (content.trim()) {
-          text = normalizeCookies(content)
-          break
-        }
-      } catch {}
-    }
-    if (!text && this.opts.cookies) text = decodeCookies(this.opts.cookies)
-    if (!text) {
-      if (this.opts.cookies) this.log.warn('YT_COOKIES ne ressemble pas à un fichier cookies.txt : ignoré')
-      this._cookies = null
-      return null
-    }
-    // Copie modifiable : yt-dlp réécrit le fichier de cookies.
-    await fsp.mkdir(JOBS_DIR, { recursive: true })
-    const file = path.join(JOBS_DIR, 'cookies.txt')
-    await fsp.writeFile(file, text, { mode: 0o600 })
-    this._cookies = file
-    return file
-  }
-
-  async commonArgs(bin, ffmpeg) {
+  /** Arguments communs à tous les appels yt-dlp. cookieFile : copie de travail des cookies (ou null). */
+  async commonArgs(bin, ffmpeg, cookieFile = null) {
     const args = ['--ignore-config', '--socket-timeout', '30', '--retries', '3', '--fragment-retries', '3']
     const nodeMajor = Number(process.versions.node.split('.')[0])
     if (bin.version >= '2025.11.12' && nodeMajor >= 22) args.push('--js-runtimes', `node:${process.execPath}`)
     if (ffmpeg && path.isAbsolute(ffmpeg.path)) args.push('--ffmpeg-location', ffmpeg.path)
-    const cookies = await this.cookiesFile()
-    if (cookies) args.push('--cookies', cookies)
+    if (cookieFile) args.push('--cookies', cookieFile)
     args.push(...splitArgs(this.opts.extraArgs))
     return args
+  }
+
+  /**
+   * Lance yt-dlp avec la bonne stratégie d'authentification :
+   *  - « auto » : d'abord SANS cookies (le compte n'est pas sollicité inutilement) ; si YouTube bloque
+   *    (« confirme que tu n'es pas un robot »), on réessaie AVEC les cookies, puis pendant 30 min on commence par eux ;
+   *  - « always » : cookies d'abord ;
+   *  - cookies périmés ou refusés : on repasse sans cookies et le propriétaire est prévenu.
+   * Les cookies renouvelés par YouTube pendant l'appel sont sauvegardés (voir ytauth.js).
+   * build(commonArgs) → arguments complets. only : 'anon' | 'cookies' pour forcer un mode.
+   */
+  async runYt(bin, ffmpeg, build, { timeoutMs = 120_000, only = null } = {}) {
+    const lease = only === 'anon' ? null : await this.auth.acquire().catch(() => null)
+    try {
+      let order
+      if (only === 'cookies') order = lease ? ['cookies'] : []
+      else if (!lease) order = ['anon']
+      else if (this.opts.cookiesMode === 'always' || this.#anonBlocked()) order = ['cookies', 'anon']
+      else order = ['anon', 'cookies']
+      if (!order.length) throw new MediaError('🔐 Aucun cookie YouTube utilisable (envoie un cookies.txt avec .ytcookies).')
+
+      let last = null
+      let stderr = ''
+      for (const mode of order) {
+        const args = build(await this.commonArgs(bin, ffmpeg, mode === 'cookies' ? lease.file : null))
+        const res = await runProcess(bin.path, args, { timeoutMs })
+        const output = `${res.stderr}\n${res.stdout}`
+        if (mode === 'cookies') await this.auth.settle(lease, output)
+        else if (res.code !== 0 && BOT_RE.test(output)) this.anonBlockedAt = Date.now()
+        stderr += `${res.stderr}\n`
+        last = { ...res, mode }
+        if (res.code === 0 || res.timedOut) break
+        if (VIDEO_ERROR_RE.test(output) && !BOT_RE.test(output) && !COOKIES_INVALID_RE.test(output)) break
+        this.log.info({ mode, error: lastErrorLine(output) }, 'yt-dlp a échoué, essai avec une autre méthode')
+      }
+      return { ...last, stderr: stderr.slice(-64_000) }
+    } finally {
+      await lease?.dispose()
+    }
+  }
+
+  #anonBlocked() {
+    return this.anonBlockedAt && Date.now() - this.anonBlockedAt < ANON_BLOCKED_FOR
+  }
+
+  /** Teste les cookies sur une vidéo publique. Renvoie { state, ok, message }. */
+  async checkCookies() {
+    await this.auth.load()
+    if (this.auth.state === 'none') return { state: 'none', ok: false, message: 'Aucun cookie YouTube enregistré.' }
+    if (this.auth.state === 'invalid') return { state: 'invalid', ok: false, message: 'Les cookies sont marqués comme expirés.' }
+    const bin = await this.ytdlp()
+    const res = await this.runYt(
+      bin,
+      null,
+      (common) => [...common, '--simulate', '--no-playlist', '-q', '--print', '%(id)s', '--', CHECK_VIDEO],
+      { timeoutMs: 120_000, only: 'cookies' },
+    )
+    const output = `${res.stderr}\n${res.stdout}`
+    if (this.auth.state === 'invalid') return { state: 'invalid', ok: false, message: 'YouTube a refusé les cookies (session fermée).' }
+    if (res.code === 0) {
+      this.auth.noteChecked(true)
+      return { state: 'ok', ok: true, message: 'Les cookies fonctionnent.' }
+    }
+    this.log.warn({ error: lastErrorLine(output) }, 'Test des cookies YouTube : échec')
+    return { state: 'unknown', ok: false, message: explainError(output) }
   }
 
   // ── Recherche ──
@@ -604,8 +645,7 @@ export class MediaService {
 
   async searchYtDlp(query, limit = 5) {
     const bin = await this.ytdlp()
-    const args = [...(await this.commonArgs(bin, null)), '--flat-playlist', '-J', '--', `ytsearch${limit}:${query}`]
-    const res = await runProcess(bin.path, args, { timeoutMs: 120_000 })
+    const res = await this.runYt(bin, null, (common) => [...common, '--flat-playlist', '-J', '--', `ytsearch${limit}:${query}`])
     if (res.code !== 0) throw new MediaError(explainError(res.stderr), { detail: lastErrorLine(res.stderr) })
     let data
     try {
@@ -640,8 +680,7 @@ export class MediaService {
     }
     // Autre site (TikTok, Instagram, SoundCloud…) : yt-dlp lit les infos.
     const bin = await this.ytdlp()
-    const args = [...(await this.commonArgs(bin, null)), '-J', '--no-playlist', '--flat-playlist', '--', url]
-    const res = await runProcess(bin.path, args, { timeoutMs: 120_000 })
+    const res = await this.runYt(bin, null, (common) => [...common, '-J', '--no-playlist', '--flat-playlist', '--', url], { only: 'anon' })
     if (res.code !== 0) throw new MediaError(explainError(res.stderr), { detail: lastErrorLine(res.stderr) })
     let info
     try {
@@ -757,8 +796,8 @@ export class MediaService {
   }
 
   async download({ bin, ffmpeg, url, dir, kind, maxSeconds }) {
-    const args = [
-      ...(await this.commonArgs(bin, ffmpeg)),
+    const build = (common) => [
+      ...common,
       '--no-playlist',
       '--no-progress',
       '--no-mtime',
@@ -774,7 +813,8 @@ export class MediaService {
       '--',
       url,
     ]
-    const res = await runProcess(bin.path, args, { timeoutMs: DOWNLOAD_TIMEOUT })
+    // Les cookies Google ne servent que pour YouTube (TikTok, SoundCloud… : sans compte).
+    const res = await this.runYt(bin, ffmpeg, build, { timeoutMs: DOWNLOAD_TIMEOUT, only: parseYouTubeId(url) ? null : 'anon' })
     const output = `${res.stderr}\n${res.stdout}`
     if (res.timedOut) throw new MediaError('⌛ Le téléchargement a pris trop de temps.')
     if (/does not pass filter/i.test(output)) {

@@ -70,4 +70,5 @@ jobs:
           VIDEO_MAX_HEIGHT: ${{ vars.VIDEO_MAX_HEIGHT }}
           MEDIA_MAX_MB: ${{ vars.MEDIA_MAX_MB }}
           YTDLP_ARGS: ${{ vars.YTDLP_ARGS }}
+          YT_COOKIES_MODE: ${{ vars.YT_COOKIES_MODE }}
         run: node scripts/actions-host.mjs

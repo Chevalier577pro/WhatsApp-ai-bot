@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node test/smoke.js && node test/features.js",
+    "test": "node test/smoke.js && node test/features.js && node test/ytauth.js",
     "postinstall": "node scripts/install-ytdlp.js"
   },
   "engines": {

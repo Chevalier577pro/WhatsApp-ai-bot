@@ -265,11 +265,22 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 - En mode discret, la miniature et le fichier arrivent dans « Moi ».
 - Rien à installer : **yt-dlp** est téléchargé pendant `npm install` (dossier `bin/`, mis à jour tout seul chaque jour) et **ffmpeg** vient du paquet `ffmpeg-static`. Chaque run GitHub Actions le télécharge donc au démarrage (quelques secondes de plus).
 
-**Si YouTube bloque le serveur** (« confirme que tu n'es pas un robot »), ce qui arrive souvent avec les serveurs d'hébergeurs (dont GitHub Actions) :
+**Si YouTube bloque le serveur** (« confirme que tu n'es pas un robot »), ce qui arrive souvent avec les serveurs d'hébergeurs (dont GitHub Actions), connecte ton compte YouTube **directement depuis WhatsApp** :
 
-1. Sur ton ordinateur, connecte-toi à YouTube (de préférence avec un compte secondaire) et exporte les cookies au format `cookies.txt` (par exemple avec l'extension « Get cookies.txt LOCALLY »).
-2. Sur GitHub → **Settings → Secrets and variables → Actions** → crée le secret `YT_COOKIES` et colle-y le contenu du fichier (brut ou encodé en base64).
-3. Relance le workflow (annule le run en cours puis *Run workflow*) : `.statut` affiche « cookies YouTube ✅ ».
+1. Sur ton ordinateur, ouvre une **fenêtre de navigation privée** et connecte-toi à YouTube (de préférence avec un compte secondaire).
+2. Dans **ce même onglet**, va sur `https://www.youtube.com/robots.txt` (ça empêche YouTube de renouveler la session dans ton navigateur : c'est ce renouvellement qui rendait les anciens cookies inutilisables après 2-3 téléchargements).
+3. Exporte les cookies `youtube.com` au format `cookies.txt` (extension « Get cookies.txt LOCALLY »), puis **ferme la fenêtre privée** sans jamais la rouvrir.
+4. Envoie le fichier `cookies.txt` au bot, dans ta discussion « Moi », avec la légende **`.ytcookies`**. Le bot l'enregistre, **efface ton message**, teste les cookies et te confirme. Plus besoin de toucher aux secrets GitHub ni de relancer le workflow.
+
+**Pourquoi ça tient dans le temps maintenant :**
+- 🔄 **Cookies auto-renouvelés** : YouTube renouvelle les cookies à chaque utilisation. Le bot garde la version renouvelée et repart d'elle au prochain téléchargement **et après chaque redémarrage** (avant, il relisait toujours le vieux secret). Avec `MONGODB_URI`, cette sauvegarde survit aux runs GitHub Actions.
+- 🧠 **Cookies seulement quand il le faut** (`YT_COOKIES_MODE=auto`, par défaut) : le bot essaie d'abord sans compte, et n'utilise le tien que si YouTube bloque (puis directement pendant 30 min). Ton compte est donc beaucoup moins sollicité. `YT_COOKIES_MODE=always` : toujours avec cookies.
+- 🩺 **Test automatique toutes les 12 h** (et au démarrage) : si YouTube ferme la session, tu reçois un message dans « Moi » **avant** qu'un `.song` échoue, avec la marche à suivre. Le bot continue en attendant sans cookies.
+- 🔒 `.ytcookies` est **réservé au propriétaire** ; les cookies ne sont jamais affichés ni écrits dans les logs.
+
+Commandes : **`.ytcookies`** (état + guide) • `.ytcookies test` (vérifier) • `.ytcookies reset` (déconnecter).
+
+> ℹ️ La connexion « par mot de passe / code Google » (OAuth) n'est plus acceptée par YouTube pour yt-dlp depuis 2024 : les cookies exportés en fenêtre privée sont la seule méthode de connexion qui fonctionne encore. Le secret `YT_COOKIES` reste accepté (il sert de première version, remplacée ensuite par les cookies renouvelés ; si tu changes sa valeur, il remplace la version sauvegardée).
 
 ⚠️ Ne mets jamais `cookies.txt` sur GitHub (il est dans `.gitignore`) : il donne accès à ton compte YouTube.
 
@@ -292,7 +303,8 @@ Ces deux commandes sont **ouvertes à tout le monde** : tes contacts et les memb
 | `LOG_LEVEL` | Niveau de logs (`info`, `debug`…) | `info` |
 | `DATA_DIR` | Dossier des données sans MongoDB | `./data` |
 | `PORT` | Port local de la sonde de vie (non exposée sur GitHub Actions) | `3000` |
-| `YT_COOKIES` | `.song`/`.video` : cookies YouTube (contenu de cookies.txt, brut ou base64) si YouTube bloque le serveur | — |
+| `YT_COOKIES` | (facultatif) première version des cookies YouTube (contenu de cookies.txt, brut ou base64). Le plus simple : envoie le fichier avec `.ytcookies` | — |
+| `YT_COOKIES_MODE` | `auto` : cookies seulement si YouTube bloque • `always` : toujours | `auto` |
 | `YT_COOKIES_FILE` | Chemin d'un fichier cookies.txt (sur un serveur à toi ; sur GitHub Actions utilise le secret `YT_COOKIES`) | — |
 | `SONG_MAX_MINUTES` · `VIDEO_MAX_MINUTES` | Durée max pour `.song` · `.video` | `30` · `15` |
 | `VIDEO_MAX_HEIGHT` | Hauteur max des vidéos | `480` |
@@ -331,7 +343,7 @@ Si le bot semble arrêté : onglet **Actions** → vérifie qu'un run « Héberg
 | Modèle indisponible (erreur 404) | Choisis-en un autre avec `.models` (option 6 du menu). |
 | Erreur 429 | Trop de requêtes pour ta clé NVIDIA : patiente un peu ou augmente le délai (`.delai`). |
 | Réglages perdus après un redémarrage | Normal sans base de données : le disque de GitHub Actions est effacé à chaque run (~6 h). Réactive `.ai` / `.meai` / `.aai`, ou ajoute `MONGODB_URI` pour tout garder. |
-| `.song`/`.video` : « YouTube bloque le serveur » | Ajoute tes cookies YouTube (voir « Musique et vidéos »). |
+| `.song`/`.video` : « YouTube bloque le serveur » ou « cookies expirés » | Envoie un `cookies.txt` exporté en **fenêtre privée** avec la légende `.ytcookies` (voir « Musique et vidéos »). Ajoute `MONGODB_URI` pour que les cookies renouvelés survivent aux redémarrages. |
 | `.song`/`.video` : « Aucun format » ou erreur 403 | yt-dlp se met à jour tout seul chaque jour ; relance le workflow (annule le run puis *Run workflow*) pour forcer la dernière version. |
 | Fichier trop lourd ou trop long | Augmente `MEDIA_MAX_MB`, `SONG_MAX_MINUTES` ou `VIDEO_MAX_MINUTES`. |
 
