@@ -46,9 +46,23 @@ export const config = Object.freeze({
 
   nvidiaApiKey: env('NVIDIA_API_KEY'),
   nvidiaBaseUrl: env('NVIDIA_BASE_URL', 'https://integrate.api.nvidia.com/v1').replace(/\/+$/, ''),
-  nvidiaModel: env('NVIDIA_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'),
-  // Modèle qui regarde les images reçues (doit accepter les images)
-  nvidiaVisionModel: env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+  // IA par défaut (générale) : comprend la demande, répond, et confie les médias / générations aux IA spécialisées
+  nvidiaModel: env('NVIDIA_MODEL', 'nvidia/nemotron-3-ultra-550b-a55b'),
+  // IA de compréhension d'audio / vidéo / image (doit accepter les médias)
+  nvidiaVisionModel: env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'),
+  // Taille max (Mo, en base64) d'un média envoyé à l'IA de compréhension (compressé avec ffmpeg si besoin)
+  omniMaxMb: Math.max(1, Math.min(20, Number(env('OMNI_MAX_MB', '4')) || 4)),
+
+  // IA de génération (images, vidéos) : NVIDIA Cosmos3 Nano
+  cosmos: Object.freeze({
+    url: env('COSMOS_URL', 'https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano'),
+    videoResolution: env('COSMOS_VIDEO_RESOLUTION', '480_16_9'),
+    imageResolution: env('COSMOS_IMAGE_RESOLUTION', '720_1_1'),
+    videoFrames: Math.max(25, Math.min(397, int('COSMOS_VIDEO_FRAMES', 121))),
+    fps: Math.max(1, Math.min(60, int('COSMOS_FPS', 24))),
+    steps: Math.max(0, Math.min(100, int('COSMOS_STEPS', 0))),
+    timeoutMs: Math.max(60, int('COSMOS_TIMEOUT_SECONDS', 600)) * 1000,
+  }),
 
   prefix: env('PREFIX', '.'),
   botName: env('BOT_NAME', 'Nova'),

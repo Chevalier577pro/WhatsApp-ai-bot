@@ -7,6 +7,7 @@
 import { claimsFile, extractFiles, fileFromMemory, LEGACY_MEMO, stripFakeFiles } from './files.js'
 import { buildActionsRule, hasActions, parseActions } from './actions.js'
 import { formatLocalIso } from '../utils/when.js'
+import { buildSpecialistsRule, hasSpecialists, parseSpecialists } from './specialists.js'
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -19,7 +20,7 @@ export const MAX_CONTEXT_CHARS = 300_000
 
 const MEDIA_RULE =
   "Les fichiers reçus (PDF, Word, Excel, texte, code, .md, .env, archives…) apparaissent sous la forme [fichier « nom » — type] suivi de leur contenu puis [fin du fichier] : tu les as bien lus, utilise leur contenu directement (résumer, expliquer, corriger, traduire…) sans dire que tu ne peux pas ouvrir de fichiers. Si un fichier est signalé comme illisible, dis-le simplement. Plusieurs fichiers ou images peuvent arriver à la suite : tiens-en compte ensemble. "
-  + "Les images que tu as pu regarder apparaissent sous la forme [image : description] : réagis-y naturellement, comme si tu voyais l'image (sans parler de « description »). Les autres médias apparaissent entre crochets (ex : [image], [note vocale]) : si on attend ta réaction, dis simplement que tu ne peux pas les voir ou les écouter pour l'instant."
+  + "Les images que tu as pu regarder apparaissent sous la forme [image : description] : réagis-y naturellement, comme si tu voyais l'image (sans parler de « description »). Les autres médias apparaissent entre crochets (ex : [note vocale], [sticker]) : si on attend ta réaction, dis simplement que tu ne peux pas les voir ou les écouter pour l'instant."
 const FILES_RULE =
   "Tu peux envoyer des fichiers (.html, .txt, .md, .csv, .json, code…). Quand on te demande un fichier, ou qu'un long contenu (page web, code complet, document) est plus pratique en pièce jointe, écris son contenu complet entre <file name=\"nom.ext\"> et </file> : il sera envoyé comme document WhatsApp. Choisis un nom et une extension adaptés, mets uniquement le contenu du fichier entre les balises (il peut être aussi long que nécessaire) et ajoute une courte phrase en dehors. Les fichiers déjà envoyés apparaissent dans l'historique avec ces balises. À chaque nouvelle demande, réécris le fichier en entier entre les balises : annoncer un fichier sans les balises n'envoie rien."
 const FILE_NUDGE =
@@ -34,7 +35,7 @@ function formatDate(timeZone, now = new Date()) {
   }
 }
 
-export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false, tools = null, task = null }) {
+export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false, tools = null, task = null, specialists = null }) {
   const owner = ownerName || 'le propriétaire du compte'
   const tag = ownerName || 'Propriétaire' // nom utilisé entre crochets dans l'historique
   const where = chat?.isGroup
@@ -86,6 +87,8 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
   // .meai parle à ta place : pas de fichiers envoyés en ton nom
   if (mode !== 'meai') L.push(FILES_RULE)
   if (mode !== 'meai' && tools) L.push(buildActionsRule({ tools, owner, timeZone, now: now || new Date() }))
+  // IA spécialisées (compréhension audio / vidéo / image, génération) : jamais en .meai (l'IA parle à ta place)
+  if (mode !== 'meai' && specialists) L.push(buildSpecialistsRule(specialists))
   if (task) {
     L.push(
       `TÂCHE PROGRAMMÉE : c'est maintenant l'heure d'exécuter une consigne que ${task.requester || owner} t'avait donnée à l'avance. Consigne : « ${task.instruction} ». Écris directement le message à envoyer maintenant dans cette discussion (pas de « voici le message », pas de méta-commentaire). Si la consigne demande une action (télécharger, lancer une commande…), annonce-la brièvement et utilise la balise correspondante.`,
@@ -99,7 +102,7 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
 }
 
 /** Historique mémoire -> messages au format OpenAI (rôles alternés, fusionnés si besoin). */
-export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now, tools = null, task = null }) {
+export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now, tools = null, task = null, specialists = null }) {
   const owner = ownerName || 'Propriétaire'
   const asOwner = mode === 'meai' // l'IA joue ton rôle
   // Une réponse .meai est envoyée « comme toi » ; une réponse .ai / .aai vient de l'assistant
@@ -146,7 +149,7 @@ export function buildMessages({ mode, settings, history, chat, ownerName, timeZo
     else out.push({ role: 'user', content: go })
   }
   while (out.length && out[0].role !== 'user') out.shift()
-  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem, tools, task })
+  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem, tools, task, specialists })
   return [{ role: 'system', content: system }, ...out]
 }
 
@@ -186,12 +189,24 @@ function finish(res, names) {
   const { text, files } = extractFiles(res.text)
   // Les balises d'action sont cherchées APRÈS les fichiers : un <cmd> écrit dans un fichier n'est jamais exécuté
   const acts = parseActions(text)
-  return { ...res, text: cleanReply(acts.text, names), files, cmds: acts.cmds, schedules: acts.schedules, tags: acts.tags }
+  // Balises des IA spécialisées (<understand>, <generate>) : retirées du texte, exécutées par le bot
+  const spec = parseSpecialists(acts.text)
+  return {
+    ...res,
+    text: cleanReply(spec.text, names),
+    files,
+    cmds: acts.cmds,
+    schedules: acts.schedules,
+    understand: spec.understand,
+    generate: spec.generate,
+    tags: [...acts.tags, ...spec.tags],
+  }
 }
 
 export class AIEngine {
-  constructor({ client, settings, timeZone = 'Europe/Paris' }) {
+  constructor({ client, settings, timeZone = 'Europe/Paris', generator = null }) {
     this.client = client
+    this.generator = generator // IA de génération (Cosmos), facultative
     this.settings = settings
     this.timeZone = timeZone
   }
@@ -208,9 +223,10 @@ export class AIEngine {
    * Appel du modèle + extraction des fichiers. Si la réponse annonce un fichier sans l'écrire,
    * on redemande une fois ; sinon les faux « 📎 fichier envoyé » sont retirés.
    */
-  async #complete({ model, messages, s, names, files = true }) {
-    const opts = { model, temperature: s.temperature, maxTokens: s.maxTokens, reasoning: s.reasoning }
-    const first = await this.client.chat({ ...opts, messages })
+  async #complete({ model, messages, s, names, files = true, onThinking = null }) {
+    // Raisonnement en direct : le modèle doit réfléchir pour qu'il y ait quelque chose à afficher
+    const opts = { model, temperature: s.temperature, maxTokens: s.maxTokens, reasoning: s.reasoning || !!onThinking }
+    const first = await this.client.chat({ ...opts, messages, onThinking })
     let res = finish(first, names)
     if (files && !res.files.length && claimsFile(first.text)) {
       try {
@@ -219,18 +235,81 @@ export class AIEngine {
       } catch {}
     }
     if (!res.files.length) res.text = stripFakeFiles(res.text)
-    if (!res.text && !res.files.length && !hasActions(res)) res.text = FILE_FAILED
+    if (!res.text && !res.files.length && !hasActions(res) && !hasSpecialists(res)) res.text = FILE_FAILED
     return res
   }
 
-  async reply({ mode, history, chat, ownerName, tools = null }) {
+  /**
+   * specialists : { understand, generate } -> l'IA par défaut peut confier la demande à une IA spécialisée (balises).
+   * onThinking : raisonnement en direct (réponse en flux).
+   */
+  async reply({ mode, history, chat, ownerName, tools = null, specialists = null, onThinking = null }) {
     const s = this.settings.all()
+    const live = mode === 'meai' ? null : onThinking
+    const reasoning = s.reasoning || !!live
     const messages = this.#withReasoningFlag(
       s.model,
-      buildMessages({ mode, settings: s, history, chat, ownerName, timeZone: this.timeZone, now: new Date(), tools: mode === 'meai' ? null : tools }),
-      s.reasoning,
+      buildMessages({
+        mode,
+        settings: s,
+        history,
+        chat,
+        ownerName,
+        timeZone: this.timeZone,
+        now: new Date(),
+        tools: mode === 'meai' ? null : tools,
+        specialists: mode === 'meai' ? null : specialists,
+      }),
+      reasoning,
     )
-    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], files: mode !== 'meai' })
+    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], files: mode !== 'meai', onThinking: live })
+  }
+
+  /**
+   * IA de compréhension (audio / vidéo / image) : reçoit le prompt rédigé par l'IA par défaut + les médias, et RÉPOND.
+   * parts = morceaux « image_url » / « video_url » / « audio_url » (voir media/prepare.js).
+   */
+  async understand({ prompt, parts, ownerName, onThinking = null }) {
+    const s = this.settings.all()
+    const model = s.visionModel
+    const onlyImages = parts.every((p) => p.type === 'image_url')
+    const hasVideo = parts.some((p) => p.type === 'video_url')
+    const system = [
+      `Tu es ${s.botName}, l'assistant IA de ${ownerName || 'ton propriétaire'} sur WhatsApp : tu analyses des médias (image, vidéo, audio) et tu réponds directement à la personne.`,
+      `Personnalité : ${s.personality}.`,
+      'Réponds en suivant la consigne, dans la langue de la consigne, de façon claire et fidèle au contenu (ne décris que ce que tu vois ou entends vraiment).',
+      'Mise en forme WhatsApp uniquement : *gras*, _italique_, listes avec « - ». Pas de titres ni de tableaux. Ne parle ni de « consigne » ni de « prompt ».',
+      s.customPrompt ? `Consignes supplémentaires : ${s.customPrompt}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    const messages = [
+      { role: 'system', content: system },
+      { role: 'user', content: [...parts, { type: 'text', text: String(prompt || 'Décris ce média en détail.').slice(0, 8000) }] },
+    ]
+    // Le modèle impose : pas de raisonnement et température 0 pour l'audio et la vidéo
+    const opts = {
+      model,
+      messages,
+      temperature: onlyImages ? s.temperature : 0,
+      maxTokens: s.maxTokens,
+      reasoning: onlyImages ? s.reasoning || !!onThinking : false,
+      onThinking: onlyImages ? onThinking : null,
+    }
+    let res
+    try {
+      res = await this.client.chat({ ...opts, extra: hasVideo ? { mm_processor_kwargs: { use_audio_in_video: true } } : null })
+    } catch (err) {
+      if (!hasVideo || ![400, 422].includes(err?.status)) throw err
+      res = await this.client.chat({ ...opts, extra: null }) // piste audio refusée : analyse des images seules
+    }
+    return { text: cleanReply(res.text, [s.botName, ownerName]), model: res.model }
+  }
+
+  /** IA de génération (Cosmos) : { kind: 'video'|'image', prompt, ratio, seconds } -> { buffer, mimetype, kind } */
+  async generate(request, opts) {
+    if (!this.generator) throw new Error('Génération indisponible (IA de génération non configurée).')
+    return this.generator.generate(request, opts)
   }
 
   /** Tâche programmée (.programai, ou programmée par l'IA) : l'IA rédige maintenant ce qu'elle doit envoyer. */

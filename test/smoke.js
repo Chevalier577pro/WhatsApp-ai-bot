@@ -642,12 +642,11 @@ await test("Bot : l'IA voit les images, envoie des fichiers, tokens illimités",
   })
   await up(incoming(friend, '.ai', { fromMe: true }))
 
-  // une photo sans légende : l'IA la regarde puis répond
+  // une photo sans légende : elle reçoit une référence (l'IA de compréhension l'analysera à la demande) puis l'IA répond
   let n = wa.sent.length
   await up(photo(friend), 200)
-  assert.equal(ai.looked.length, 1)
-  assert.equal(ai.looked[0].mimetype, 'image/jpeg')
-  assert.ok(ai.calls.at(-1).history.some((e) => e.t === '[image : Un chat roux dort sur un canapé bleu.]'))
+  assert.equal(ai.looked.length, 0, "l'image n'est plus décrite d'office : c'est l'IA de compréhension qui l'analyse sur demande")
+  assert.ok(ai.calls.at(-1).history.some((e) => /^\[image réf:[0-9a-f]{6}\]$/.test(e.t)))
   const out = wa.sent.slice(n).filter((s) => s.jid === friend)
   assert.deepEqual(wa.reactions.map((r) => r.text), ['⚙️', ''], 'engrenage pendant la réponse, retiré ensuite')
   assert.equal(out[0].text, 'Voici ta page !')
@@ -655,19 +654,18 @@ await test("Bot : l'IA voit les images, envoie des fichiers, tokens illimités",
   assert.equal(out[1].content.mimetype, 'text/html')
   assert.equal(out[1].content.document.toString(), '<h1>Salut</h1>')
   const mem = bot.memory.get(friend)
-  assert.ok(!mem.some((e) => e.i), "l'image n'est regardée qu'une fois")
+  assert.ok(!mem.some((e) => e.i))
   assert.deepEqual(mem.at(-1).f, [{ n: 'page.html', c: '<h1>Salut</h1>' }], "le contenu du fichier est gardé pour l'IA")
 
   // message suivant : pas de nouveau téléchargement
   await up(incoming(friend, 'Tu peux la modifier ?'), 200)
-  assert.equal(wa.downloads, 1)
+  assert.ok(!wa.downloads)
 
   // dans « Moi », une photo avec légende déclenche ton IA privée
   await up(incoming(self, '.ai', { fromMe: true }))
   n = ai.calls.length
   await up(photo(self, 'Tu vois quoi ?', { fromMe: true }), 200)
   assert.equal(ai.calls.length, n + 1)
-  assert.equal(ai.looked.at(-1).caption, 'Tu vois quoi ?')
 
   // .vision off : l'image reste « [image] », pas de réponse à une photo seule
   await up(incoming(self, '.vision off', { fromMe: true }))
@@ -675,7 +673,7 @@ await test("Bot : l'IA voit les images, envoie des fichiers, tokens illimités",
   n = ai.calls.length
   await up(photo(friend), 200)
   assert.equal(ai.calls.length, n)
-  assert.equal(wa.downloads, 2)
+  assert.ok(!wa.downloads)
 
   // .ask : un fichier seul est bien envoyé
   n = wa.sent.length

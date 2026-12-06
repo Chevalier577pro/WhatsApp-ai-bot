@@ -340,14 +340,13 @@ await test("Fichiers : PDF + .env + .md + plusieurs images lus avant la réponse
   await up(doc(friend, makePdf('Facture numero 42'), 'facture.pdf', 'application/pdf', 'Tu peux résumer ?'), 400)
   const last = ai.calls.at(-1)
   const joined = last.history.map((e) => e.t).join('\n')
-  assert.match(joined, /\[image : image n°1\]/)
-  assert.match(joined, /\[image : image n°2\]/)
+  assert.equal((joined.match(/\[image réf:[0-9a-f]{6}\]/g) || []).length, 2, 'les images reçoivent une référence pour l\'IA de compréhension')
   assert.match(joined, /\[fichier « \.env »[^\n]*\]\nSECRET_TOKEN=xyz/)
   assert.match(joined, /\[fichier « notes\.md »[^\n]*\]\n# Notes/)
   assert.match(joined, /\[fichier « facture\.pdf » — PDF, 1 page/)
   assert.match(joined, /Facture numero 42/)
   assert.match(joined, /Tu peux résumer \?/)
-  assert.equal(ai.looked.length, 2)
+  assert.equal(ai.looked.length, 0, "les images ne sont plus décrites d'office")
   // l'IA ne relit rien au message suivant
   const n = ai.looked.length
   await up(text(friend, 'Merci'), 300)

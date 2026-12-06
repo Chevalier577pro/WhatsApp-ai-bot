@@ -19,12 +19,28 @@ import { fitImage } from '../media/image.js'
 import { formatForAI, readFile } from '../ai/reader.js'
 import { createAgent } from './agent.js'
 import { Scheduler } from './scheduler.js'
+import { LiveThinking } from './thinking.js'
+import { hasSpecialists } from '../ai/specialists.js'
+import { mediaKind, prepareForOmni, toWhatsAppVideo, DEFAULT_MAX_B64 } from '../media/prepare.js'
+import crypto from 'node:crypto'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const FRESH_MS = 10 * 60_000 // on ne répond pas aux vieux messages reçus pendant une coupure
 const PENDING_MS = 5 * 60_000
 const ATTACHMENTS_PER_REPLY = 12 // images et fichiers lus au plus avant une réponse
 const ATTACHMENT_PARALLEL = 3
+const MEDIA_TTL_MS = 3 * 60 * 60_000 // médias reçus que l'IA de compréhension peut encore analyser
+const MEDIA_PER_ANALYSIS = 4 // médias analysés ensemble dans une même demande
+const GUEST_GENERATION_COOLDOWN_MS = 60_000 // un contact ne relance pas une génération avant ce délai
+const MEDIA_LABEL = { image: 'image', video: 'vidéo', audio: 'audio' }
+
+/** « [vidéo réf:a3f9c1 · 12 s] légende » : le média reçu + sa référence (l'IA par défaut la confie à l'IA de compréhension). */
+export function describeMedia(content, media) {
+  const label = content?.media || MEDIA_LABEL[media.kind] || 'média'
+  const secs = media.seconds > 0 ? ` · ${Math.round(media.seconds)} s` : ''
+  const head = `[${label} réf:${media.ref}${secs}]`
+  return content?.text ? `${head} ${content.text}` : head
+}
 
 function timestampMs(t) {
   if (t == null) return Date.now()
@@ -51,7 +67,10 @@ export class Bot {
     this.lastIncoming = new Map() // dernier message reçu (pour le citer en groupe)
     this.pending = new Map() // réponses attendues par le menu
     this.errorNotified = new Map()
-    this.images = new TTLCache({ ttlMs: 30 * 60_000, max: 200 }) // images reçues, regardées seulement si l'IA répond
+    this.images = new TTLCache({ ttlMs: 30 * 60_000, max: 200 }) // fichiers reçus, lus seulement si l'IA répond
+    this.medias = new TTLCache({ ttlMs: MEDIA_TTL_MS, max: 150 }) // images / vidéos / audios reçus (réf -> message), analysés à la demande
+    this.lastMedia = new Map() // discussion -> référence du dernier média reçu
+    this.generatedAt = new Map() // discussion -> dernière génération (limite pour les contacts)
     this.startedAt = Date.now()
     this.media = media || null // .song / .video (créé au premier usage s'il n'est pas fourni)
     this.scheduler = new Scheduler({ bot: this, kv, log, timeZone: config.timeZone })
@@ -289,12 +308,14 @@ export class Bot {
     const modes = this.activeModes(ctx.ids)
     if (!modes.length) return
     const image = this.rememberImage(ctx)
-    this.memory.add(chat, { r: 'me', text: describe(ctx.content), image })
+    const media = this.registerMedia(ctx)
+    this.memory.add(chat, { r: 'me', text: media ? describeMedia(ctx.content, media) : describe(ctx.content), image })
+    const wants = text || image || media?.triggers
     // Dans ta discussion perso (« Moi ») avec .ai actif : tu discutes en privé avec ton IA
-    if (ctx.self && modes.includes('ai') && (text || image) && ctx.fresh) return this.schedule(ctx, 'ai', 0)
+    if (ctx.self && modes.includes('ai') && wants && ctx.fresh) return this.schedule(ctx, 'ai', 0)
     this.cancel(chat) // tu as répondu toi-même : on annule la réponse automatique prévue
     // .aai : l'IA te répond aussi à toi, dans cette discussion (privée ou groupe)
-    if (!ctx.self && (text || image) && ctx.fresh && this.canReply(ctx.ids, 'aai')) this.schedule(ctx, 'aai')
+    if (!ctx.self && wants && ctx.fresh && this.canReply(ctx.ids, 'aai')) this.schedule(ctx, 'aai')
   }
 
   /** Message reçu d'un contact ou d'un groupe. */
@@ -319,9 +340,10 @@ export class Bot {
     const name = msg.pushName || (sender ? jidToNumber(sender) : 'Contact')
     if (!isGroup && msg.pushName) this.setLabel(chat, msg.pushName)
     const image = this.rememberImage(ctx)
-    this.memory.add(chat, { r: 'them', name, text: describe(content), image })
+    const media = this.registerMedia(ctx)
+    this.memory.add(chat, { r: 'them', name, text: media ? describeMedia(content, media) : describe(content), image })
     this.lastIncoming.set(chat, msg)
-    if ((!content.text && !image) || !ctx.fresh) return // autre média sans texte : gardé en mémoire, pas de réponse
+    if ((!content.text && !image && !media?.triggers) || !ctx.fresh) return // autre média sans texte : gardé en mémoire, pas de réponse
     if (
       isGroup &&
       this.settings.get('groupMode') === 'mention' &&
@@ -336,20 +358,39 @@ export class Bot {
   // ---------- images et fichiers reçus ----------
 
   /**
-   * Garde une image ou un fichier reçu : l'IA le lit seulement au moment de répondre.
-   * -> id du message, ou null (pas un média lisible, ou lecture désactivée).
+   * Garde un fichier reçu (document, ou image envoyée comme document) : l'IA le lit seulement au moment de répondre.
+   * Les images, vidéos et audios passent par registerMedia (IA de compréhension).
+   * -> id du message, ou null (pas un fichier lisible, ou lecture désactivée).
    */
   rememberImage(ctx) {
     const type = ctx.content?.type
-    if (!ctx.key?.id || (type !== 'imageMessage' && type !== 'documentMessage')) return null
-    let kind = 'image'
-    if (type === 'documentMessage') {
-      if (!this.settings.get('docs')) return null
-      kind = /^image\//i.test(unwrapMessage(ctx.msg.message)?.documentMessage?.mimetype || '') ? 'image' : 'doc'
-    }
+    if (!ctx.key?.id || type !== 'documentMessage') return null
+    if (!this.settings.get('docs')) return null
+    const node = unwrapMessage(ctx.msg.message)?.documentMessage
+    if (mediaKind(type, node) && !/^image\//i.test(node?.mimetype || '')) return null // vidéo / audio : voir registerMedia
+    const kind = /^image\//i.test(node?.mimetype || '') ? 'image' : 'doc'
     if (kind === 'image' && !this.settings.get('vision')) return null
     this.images.set(ctx.key.id, { msg: ctx.msg, caption: ctx.content.text || '', kind })
     return ctx.key.id
+  }
+
+  /**
+   * Enregistre une image, vidéo ou note vocale reçue sous une référence courte (réf:a3f9c1) visible dans la mémoire :
+   * l'IA par défaut la confie ensuite, à la demande, à l'IA de compréhension audio / vidéo / image.
+   * -> { ref, kind, seconds, triggers } ou null. triggers : le média seul déclenche une réponse (image ; vocal dans « Moi »).
+   */
+  registerMedia(ctx) {
+    if (!this.settings.get('vision') || !ctx.key?.id) return null
+    const type = ctx.content?.type
+    const node = unwrapMessage(ctx.msg.message)?.[type]
+    const kind = mediaKind(type, node)
+    if (!kind || (type === 'documentMessage' && kind === 'image')) return null // images en document : lues comme des fichiers
+    const ref = crypto.randomBytes(3).toString('hex')
+    const seconds = Number(node?.seconds) || 0
+    this.medias.set(ref, { msg: ctx.msg, kind, chat: ctx.chat, seconds, mimetype: node?.mimetype || '' })
+    this.lastMedia.set(ctx.chat, ref)
+    if (this.lastMedia.size > 300) this.lastMedia.delete(this.lastMedia.keys().next().value)
+    return { ref, kind, seconds, triggers: kind === 'image' || (kind === 'audio' && !!ctx.self) }
   }
 
   /** Décrit une image avec le modèle de vision. -> texte pour l'IA. */
@@ -481,6 +522,8 @@ export class Bot {
     if (!last || last.r !== (toOwner ? 'me' : 'them')) return
     this.busy.add(chat)
     const gear = await this.react(ctx, '⚙️')
+    // Raisonnement en direct : message modifié pendant que l'IA réfléchit, supprimé une fois la réponse envoyée (jamais en .meai)
+    const live = mode !== 'meai' && this.settings.get('liveThinking') ? new LiveThinking({ wa: this.wa, chat, log: this.log }) : null
     try {
       await this.wa.presence(chat, 'composing')
       history = await this.seeImages(ctx, history)
@@ -492,12 +535,21 @@ export class Bot {
         chat: info,
         ownerName: this.ownerName(),
         tools: mode === 'meai' ? null : this.agent.tools(perm),
+        specialists: mode === 'meai' ? null : this.specialistsFor(history, chat),
+        onThinking: live ? (text) => live.update(text) : null,
       })
       const newer = this.memory.get(chat).filter((e) => e.ts > last.ts)
       if (!ctx.self && newer.some((e) => e.r === 'me')) return // tu as écrit entre-temps
       if (!this.canReply(ctx.ids, mode)) return // mode désactivé entre-temps
       let text = res.text
-      const files = res.files || []
+      let files = res.files || []
+      // IA spécialisées : l'IA par défaut a rédigé le prompt, c'est l'IA de compréhension / de génération qui répond
+      let special = null
+      if (mode !== 'meai' && hasSpecialists(res)) {
+        special = await this.runSpecialists(res, { ctx, chat, perm, live })
+        text = special.text
+        files = []
+      }
       // Commandes et programmations demandées par l'IA : programmé tout de suite (récapitulatif ajouté au texte), commandes lancées après l'envoi
       let plan = null
       if (mode !== 'meai' && (res.cmds?.length || res.schedules?.length)) {
@@ -508,12 +560,19 @@ export class Bot {
       if (text && mode !== 'meai' && this.settings.get('signature')) text += `\n\n_— ${this.settings.get('botName')} 🤖_`
       // .aai : l'IA cite ton message pour montrer qu'elle te répond à toi
       const quoted = mode === 'aai' ? ctx.msg : ctx.isGroup ? this.lastIncoming.get(chat) : undefined
-      await this.sendAll(chat, { text, files }, quoted ? { quoted } : {})
-      this.memory.addAfter(chat, { r: 'bot', mode, text: [res.text, ...(res.tags || [])].filter(Boolean).join('\n'), files }, last.ts)
+      let opts = quoted ? { quoted } : {}
+      for (const item of special?.media || []) {
+        await this.wa.send(chat, item, opts)
+        opts = {}
+      }
+      await this.sendAll(chat, { text, files }, opts)
+      await live?.finish() // le raisonnement en direct disparaît dès que la réponse est partie
+      this.memory.addAfter(chat, { r: 'bot', mode, text: [special ? special.memory : res.text, ...(res.tags || [])].filter(Boolean).join('\n'), files }, last.ts)
       if (plan) await plan.run()
     } catch (err) {
       await this.notifyError(err, ctx)
     } finally {
+      await live?.finish() // idempotent : aussi en cas d'erreur ou de réponse annulée
       if (gear) await this.react(ctx, '')
       this.busy.delete(chat)
       await this.wa.presence(chat, 'paused')
@@ -523,6 +582,92 @@ export class Bot {
         this.schedule(next.ctx, next.mode, 0)
       }
     }
+  }
+
+  // ---------- IA spécialisées (compréhension audio / vidéo / image, génération) ----------
+
+  /** Règles « IA spécialisées » à donner à l'IA par défaut (null : rien à proposer). */
+  specialistsFor(history, chat) {
+    const refs = new Set()
+    for (const e of history.slice(-60)) for (const m of String(e.t || '').matchAll(/réf:([a-z0-9]+)/gi)) refs.add(m[1])
+    const understand = this.settings.get('vision') && [...refs].some((r) => this.medias.get(r)?.chat === chat)
+    const generate = !!this.settings.get('generation') && !!this.ai.generator?.configured
+    return understand || generate ? { understand, generate } : null
+  }
+
+  /**
+   * Exécute les demandes que l'IA par défaut a confiées aux IA spécialisées.
+   * -> { text: réponse de l'IA de compréhension, media: [messages WhatsApp à envoyer], memory: texte gardé en mémoire }
+   */
+  async runSpecialists(res, { ctx, chat, perm, live }) {
+    const texts = []
+    const media = []
+    const memory = []
+    const owner = perm === 'owner'
+    const fail = async (err, title, generic) => {
+      await this.notifyError(err, ctx, title)
+      const msg = err?.message || String(err)
+      texts.push(owner ? `⚠️ ${msg}` : generic)
+      memory.push(`[${title} : échec]`)
+    }
+
+    for (const u of res.understand || []) {
+      try {
+        const refs = [...new Set(u.refs)].slice(0, MEDIA_PER_ANALYSIS)
+        if (!refs.length && this.lastMedia.get(chat)) refs.push(this.lastMedia.get(chat)) // référence oubliée : dernier média de la discussion
+        const items = refs.map((r) => this.medias.get(r)).filter((m) => m && m.chat === chat)
+        if (!items.length) {
+          texts.push("Je n'ai plus accès à ce média (trop ancien, ou le bot a redémarré). Renvoie-le-moi et redemande-moi 🙏")
+          memory.push('[média indisponible]')
+          continue
+        }
+        const labels = [...new Set(items.map((m) => ({ image: 'de l’image', video: 'de la vidéo', audio: 'de l’audio' })[m.kind]))]
+        live?.setStatus(`👁️ Analyse ${labels.join(' et ')} par l'IA de compréhension…`)
+        await this.wa.presence(chat, 'composing')
+        const ffmpeg = await Promise.resolve(this.media?.ffmpeg?.()).catch(() => null)
+        const maxB64 = this.config.omniMaxMb > 0 ? Math.round(this.config.omniMaxMb * 1048576) : DEFAULT_MAX_B64
+        const parts = []
+        for (const item of items) {
+          const raw = await this.wa.downloadMedia(item.msg)
+          const prepared = await prepareForOmni({ kind: item.kind, buffer: raw, mimetype: item.mimetype, ffmpeg, maxB64: Math.round(maxB64 / items.length) })
+          parts.push(prepared.part)
+        }
+        const answer = await this.ai.understand({ prompt: u.prompt, parts, ownerName: this.ownerName(), onThinking: live ? (t) => live.update(t) : null })
+        texts.push(answer.text)
+        memory.push(answer.text)
+      } catch (err) {
+        await fail(err, 'Compréhension du média', "Désolé, je n'ai pas réussi à analyser ce média. Tu peux réessayer ?")
+      }
+    }
+
+    for (const g of res.generate || []) {
+      const what = g.kind === 'image' ? 'image' : 'vidéo'
+      try {
+        if (!this.settings.get('generation') || !this.ai.generator?.configured) throw new Error('La génération d’images et de vidéos est désactivée (.generation on pour la réactiver).')
+        const wait = GUEST_GENERATION_COOLDOWN_MS - (Date.now() - (this.generatedAt.get(chat) || 0))
+        if (!owner && wait > 0) {
+          texts.push(`⏳ Une génération vient de se terminer : réessaie dans ${Math.ceil(wait / 1000)} s.`)
+          memory.push('[génération refusée : trop rapprochée]')
+          continue
+        }
+        this.generatedAt.set(chat, Date.now())
+        live?.setStatus(g.kind === 'image' ? "🎨 Génération de l'image par l'IA de génération…" : '🎬 Génération de la vidéo par l’IA de génération… (jusqu’à quelques minutes)')
+        await this.wa.presence(chat, g.kind === 'image' ? 'composing' : 'recording')
+        const out = await this.ai.generate({ kind: g.kind, prompt: g.prompt, ratio: g.ratio, seconds: g.seconds })
+        if (g.kind === 'image') {
+          media.push({ image: out.buffer, mimetype: out.mimetype })
+        } else {
+          const ffmpeg = await Promise.resolve(this.media?.ffmpeg?.()).catch(() => null)
+          const video = await toWhatsAppVideo(out.buffer, ffmpeg)
+          media.push(video.converted ? { video: video.buffer, mimetype: 'video/mp4' } : { document: video.buffer, mimetype: 'video/mp4', fileName: 'video.mp4' })
+        }
+        memory.push(`[${what} générée et envoyée]`)
+      } catch (err) {
+        await fail(err, `Génération ${what === 'image' ? "de l'image" : 'de la vidéo'}`, `Désolé, je n'ai pas réussi à générer ${what === 'image' ? "l'image" : 'la vidéo'}. Tu peux réessayer ?`)
+      }
+    }
+
+    return { text: texts.filter(Boolean).join('\n\n'), media, memory: memory.filter(Boolean).join('\n') }
   }
 
   /** Les erreurs sont envoyées dans TA discussion perso, jamais à ton interlocuteur. */

@@ -5,6 +5,7 @@ import { Settings } from './settings.js'
 import { applyEnvSession } from './session.js'
 import { WhatsAppManager } from './whatsapp/manager.js'
 import { NvidiaClient } from './ai/nvidia.js'
+import { CosmosClient } from './ai/cosmos.js'
 import { AIEngine } from './ai/engine.js'
 import { Bot } from './bot/handler.js'
 import { createHealthServer } from './health.js'
@@ -40,7 +41,8 @@ async function main() {
   const wa = new WhatsAppManager({ kv, log: logger })
   const client = new NvidiaClient({ apiKey: config.nvidiaApiKey, baseUrl: config.nvidiaBaseUrl, log: logger })
   if (!client.configured) logger.warn('⚠️ NVIDIA_API_KEY manquante : le bot ne pourra pas répondre.')
-  const ai = new AIEngine({ client, settings, timeZone: config.timeZone })
+  const generator = new CosmosClient({ apiKey: config.nvidiaApiKey, url: config.cosmos.url, options: config.cosmos, log: logger })
+  const ai = new AIEngine({ client, settings, timeZone: config.timeZone, generator })
   const media = new MediaService({ options: config.media, log: logger, kv })
   const bot = new Bot({ wa, kv, settings, ai, config, log: logger, media })
   bot.attach()

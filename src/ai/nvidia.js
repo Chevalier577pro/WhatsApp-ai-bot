@@ -47,7 +47,8 @@ export class NvidiaClient {
     return !!this.apiKey
   }
 
-  async #request(path, { method = 'GET', body, timeoutMs = 90_000 } = {}) {
+  /** Envoie la requête (avec nouvelles tentatives) et renvoie la Response HTTP réussie. */
+  async #send(path, { method = 'GET', body, timeoutMs = 90_000, accept = 'application/json' } = {}) {
     if (!this.apiKey) {
       throw new AIError("NVIDIA_API_KEY manquante : ajoute ta clé (nvapi-...) dans les variables d'environnement.", { kind: 'config' })
     }
@@ -59,7 +60,7 @@ export class NvidiaClient {
           method,
           headers: {
             Authorization: `Bearer ${this.apiKey}`,
-            Accept: 'application/json',
+            Accept: accept,
             ...(body ? { 'Content-Type': 'application/json' } : {}),
           },
           body: body ? JSON.stringify(body) : undefined,
@@ -76,7 +77,7 @@ export class NvidiaClient {
         }
         throw lastErr
       }
-      if (res.ok) return res.json()
+      if (res.ok) return res
 
       const raw = await res.text().catch(() => '')
       let detail = raw
@@ -96,24 +97,119 @@ export class NvidiaClient {
     throw lastErr
   }
 
-  /** maxTokens <= 0 ou null : illimité (le modèle s'arrête à sa propre limite). */
-  async chat({ model, messages, temperature = 0.7, maxTokens = 1024, reasoning = false }) {
+  async #request(path, opts = {}) {
+    const res = await this.#send(path, opts)
+    return res.json()
+  }
+
+  /**
+   * Réponse en flux (SSE) : appelle onThinking(raisonnement_jusqu'ici) à chaque morceau de raisonnement.
+   * Le raisonnement arrive soit dans delta.reasoning_content / delta.reasoning, soit entre <think>…</think> dans le contenu.
+   * -> même forme qu'une réponse non diffusée : { choices: [{ message: { content }, finish_reason }], model, usage }
+   */
+  async #stream(path, { body, timeoutMs, onThinking }) {
+    const res = await this.#send(path, { method: 'POST', body, timeoutMs, accept: 'text/event-stream' })
+    if (!res.body?.getReader) return res.json() // pas de flux (ex : faux client de test) : réponse classique
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    let content = ''
+    let reasoning = ''
+    let finish = null
+    let usage = null
+    let model = null
+    let lastSent = ''
+    const notify = () => {
+      let thinking = reasoning
+      if (!thinking) {
+        const open = content.lastIndexOf('<think>')
+        if (open !== -1 && content.indexOf('</think>', open) === -1) thinking = content.slice(open + 7)
+      }
+      if (thinking && thinking !== lastSent) {
+        lastSent = thinking
+        try {
+          onThinking(thinking)
+        } catch {}
+      }
+    }
+    const handle = (line) => {
+      const l = line.trim()
+      if (!l.startsWith('data:')) return false
+      const payload = l.slice(5).trim()
+      if (payload === '[DONE]') return true
+      let json
+      try {
+        json = JSON.parse(payload)
+      } catch {
+        return false
+      }
+      model = json.model || model
+      usage = json.usage || usage
+      const choice = json.choices?.[0]
+      if (!choice) return false
+      const delta = choice.delta || {}
+      const r = delta.reasoning_content ?? delta.reasoning
+      if (typeof r === 'string' && r) reasoning += r
+      if (typeof delta.content === 'string') content += delta.content
+      else if (Array.isArray(delta.content)) content += delta.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).join('')
+      if (choice.finish_reason) finish = choice.finish_reason
+      notify()
+      return false
+    }
+    try {
+      let done = false
+      while (!done) {
+        const { value, done: end } = await reader.read()
+        if (end) break
+        buffer += decoder.decode(value, { stream: true })
+        let nl
+        while ((nl = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, nl)
+          buffer = buffer.slice(nl + 1)
+          if (handle(line)) {
+            done = true
+            break
+          }
+        }
+      }
+      if (buffer.trim()) handle(buffer)
+    } catch (err) {
+      try {
+        await reader.cancel()
+      } catch {}
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        throw new AIError('Le modèle met trop de temps à répondre (délai dépassé). Essaie un modèle plus rapide.', { kind: 'timeout' })
+      }
+      throw new AIError(`Flux interrompu : ${err?.message || err}`, { kind: 'network' })
+    }
+    return { model, usage, choices: [{ message: { content }, finish_reason: finish }] }
+  }
+
+  /**
+   * maxTokens <= 0 ou null : illimité (le modèle s'arrête à sa propre limite).
+   * onThinking(texte) : réponse en flux, appelée pendant que le modèle réfléchit (raisonnement en direct).
+   * extra : champs supplémentaires du corps de la requête (ex : mm_processor_kwargs pour l'audio / la vidéo).
+   */
+  async chat({ model, messages, temperature = 0.7, maxTokens = 1024, reasoning = false, onThinking = null, extra = null }) {
     const unlimited = !(Number(maxTokens) > 0)
-    const body = { model, messages, temperature, top_p: 0.95, stream: false }
+    const streaming = typeof onThinking === 'function'
+    const body = { model, messages, temperature, top_p: 0.95, stream: streaming }
     if (!unlimited) body.max_tokens = Number(maxTokens)
-    // Sans limite, une longue réponse peut prendre plusieurs minutes
-    const timeoutMs = unlimited ? 300_000 : 90_000
+    if (extra) Object.assign(body, extra)
+    // Sans limite ou avec raisonnement, une réponse peut prendre plusieurs minutes
+    const timeoutMs = unlimited || streaming || reasoning ? 300_000 : 90_000
     // Active/désactive le "mode réflexion" des modèles qui le proposent
     if (/nemotron|qwen3|deepseek-v3\.[1-9]|glm-4\.[5-9]/i.test(model)) {
       body.chat_template_kwargs = { enable_thinking: !!reasoning, thinking: !!reasoning }
     }
+    const call = () => (streaming ? this.#stream('/chat/completions', { body, timeoutMs, onThinking }) : this.#request('/chat/completions', { method: 'POST', body, timeoutMs }))
     let data
     try {
-      data = await this.#request('/chat/completions', { method: 'POST', body, timeoutMs })
+      data = await call()
     } catch (err) {
       if (!body.chat_template_kwargs || (err.status !== 400 && err.status !== 422)) throw err
       delete body.chat_template_kwargs // le modèle n'accepte pas l'option : on réessaie sans
-      data = await this.#request('/chat/completions', { method: 'POST', body, timeoutMs })
+      data = await call()
     }
     const choice = data?.choices?.[0]
     let content = choice?.message?.content

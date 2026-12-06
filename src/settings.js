@@ -1,11 +1,17 @@
 import { config } from './config.js'
 
-const DEFAULTS_VERSION = 2
+const DEFAULTS_VERSION = 3
 // Anciennes valeurs par défaut : mises à jour une seule fois, sans toucher aux choix explicites.
 const LEGACY_DEFAULTS = {
   model: 'nvidia/nemotron-3-ultra-550b-a55b',
   maxTokens: 1024,
   memory: 20,
+}
+
+// Valeurs par défaut de la version 2 (remplacées une seule fois, sans toucher aux choix explicites)
+const LEGACY_DEFAULTS_V2 = {
+  model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+  visionModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
 }
 
 export const DEFAULT_SETTINGS = () => ({
@@ -25,6 +31,8 @@ export const DEFAULT_SETTINGS = () => ({
   signature: false,
   discreet: true,
   reasoning: false,
+  liveThinking: true, // raisonnement affiché en direct (message modifié en temps réel, puis supprimé quand la réponse arrive)
+  generation: true, // l'IA peut générer des images et des vidéos (IA de génération)
   docs: true, // l'IA lit les fichiers reçus (PDF, Word, texte, .md, .env…)
   publicAi: false, // un contact peut écrire .ai pour activer l'IA quelques minutes (max 1 h) dans sa discussion
   publicAiMax: 60, // durée maximale de cette activation, en minutes (jamais plus de 60)
@@ -79,6 +87,11 @@ export class Settings {
     if (saved.model === LEGACY_DEFAULTS.model) this.data.model = d.model
     if (saved.maxTokens === LEGACY_DEFAULTS.maxTokens) this.data.maxTokens = d.maxTokens
     if (saved.memory === LEGACY_DEFAULTS.memory) this.data.memory = d.memory
+    // v3 : IA par défaut = Nemotron 3 Ultra, IA de compréhension (audio / vidéo / image) = Nemotron 3 Nano Omni
+    if (saved.defaultsVersion !== 3) {
+      if (saved.model === LEGACY_DEFAULTS_V2.model) this.data.model = d.model
+      if (saved.visionModel === LEGACY_DEFAULTS_V2.visionModel) this.data.visionModel = d.visionModel
+    }
     this.data.defaultsVersion = DEFAULTS_VERSION
     if (Object.keys(saved).length) this.save()
   }

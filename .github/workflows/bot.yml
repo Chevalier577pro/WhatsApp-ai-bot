@@ -62,6 +62,14 @@ jobs:
           NVIDIA_MODEL: ${{ secrets.NVIDIA_MODEL || vars.NVIDIA_MODEL }}
           NVIDIA_VISION_MODEL: ${{ secrets.NVIDIA_VISION_MODEL || vars.NVIDIA_VISION_MODEL }}
           NVIDIA_BASE_URL: ${{ secrets.NVIDIA_BASE_URL || vars.NVIDIA_BASE_URL }}
+          OMNI_MAX_MB: ${{ secrets.OMNI_MAX_MB || vars.OMNI_MAX_MB }}
+          COSMOS_URL: ${{ secrets.COSMOS_URL || vars.COSMOS_URL }}
+          COSMOS_VIDEO_RESOLUTION: ${{ secrets.COSMOS_VIDEO_RESOLUTION || vars.COSMOS_VIDEO_RESOLUTION }}
+          COSMOS_IMAGE_RESOLUTION: ${{ secrets.COSMOS_IMAGE_RESOLUTION || vars.COSMOS_IMAGE_RESOLUTION }}
+          COSMOS_VIDEO_FRAMES: ${{ secrets.COSMOS_VIDEO_FRAMES || vars.COSMOS_VIDEO_FRAMES }}
+          COSMOS_FPS: ${{ secrets.COSMOS_FPS || vars.COSMOS_FPS }}
+          COSMOS_STEPS: ${{ secrets.COSMOS_STEPS || vars.COSMOS_STEPS }}
+          COSMOS_TIMEOUT_SECONDS: ${{ secrets.COSMOS_TIMEOUT_SECONDS || vars.COSMOS_TIMEOUT_SECONDS }}
           MONGODB_DB: ${{ secrets.MONGODB_DB || vars.MONGODB_DB }}
           PAIRING_SITE_URL: ${{ secrets.PAIRING_SITE_URL || vars.PAIRING_SITE_URL }}
           LOG_LEVEL: ${{ secrets.LOG_LEVEL || vars.LOG_LEVEL }}

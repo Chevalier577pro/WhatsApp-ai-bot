@@ -1,6 +1,6 @@
 # 🤖 Bot WhatsApp IA (NVIDIA)
 
-Un bot WhatsApp **100 % en français**, propulsé par les modèles IA de **NVIDIA** (Nemotron 3 Nano Omni 30B par défaut, et tous les autres modèles du catalogue NVIDIA).
+Un bot WhatsApp **100 % en français**, propulsé par les modèles IA de **NVIDIA** (**Nemotron 3 Ultra** comme IA par défaut, **Nemotron 3 Nano Omni** pour comprendre audio / vidéo / image, **Cosmos3 Nano** pour générer images et vidéos, et tous les autres modèles du catalogue NVIDIA).
 Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à un **SESSION_ID** généré en une minute sur le **[site d'appairage public](https://chevalier577pro.github.io/whatsapp-pairing-site)**.
 
 **Chacun héberge son propre bot** (GitHub Actions gratuit, ta propre clé NVIDIA) : ce dépôt ne contient que le bot, pas le site. L'appairage se fait uniquement sur le site ci-dessus.
@@ -16,7 +16,12 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
-- 👁️ **L'IA voit les images** : une photo reçue (avec ou sans légende) est regardée par un modèle de vision NVIDIA avant la réponse (`.vision` pour régler).
+- 🛰️ **IA spécialisées (nouveau)** : l'IA par défaut comprend ta demande, puis choisit qui répond.
+  - Question normale → elle répond elle-même, comme d'habitude.
+  - Tu envoies une **vidéo / un vocal / une image** et tu demandes de la comprendre → l'IA par défaut rédige le prompt et le confie à l'**IA de compréhension** (Nemotron 3 Nano Omni) : c'est elle qui te répond.
+  - Tu demandes de **générer une vidéo ou une image** → l'IA par défaut rédige le prompt (en anglais) et le confie à l'**IA de génération** (Cosmos3 Nano) : c'est elle qui t'envoie le résultat.
+- 💭 **Raisonnement en direct (nouveau, activé par défaut)** : pendant que l'IA réfléchit, son raisonnement s'affiche dans un message **modifié en temps réel**, puis **supprimé** dès que la réponse est envoyée. `.pensee off` (ou menu n° 23) pour le couper. Jamais utilisé avec `.meai`.
+- 👁️ **L'IA comprend images, vidéos et audios** : envoie le média (avec ou sans légende) puis pose ta question (`.vision` pour régler).
 - 📎 **L'IA envoie des fichiers** : demande-lui une page `.html`, un `.txt`, un `.csv`, du code… elle l'envoie en pièce jointe (avec `.ai`, `.aai` et `.ask`, pas avec `.meai`).
 - 📎 **L'IA lit tous les fichiers** : PDF, Word, Excel, PowerPoint, `.txt`, `.md`, `.env`, `.json`, code, `.csv`, `.zip`… et **plusieurs fichiers / plusieurs images en même temps** (`.fichiers on/off`).
 - 🛠️ **L'IA lance les commandes elle-même** : « tu peux me télécharger cette vidéo ? » → *« Oui, je la télécharge maintenant ! »* puis elle tape `.video` dans son coin et t'envoie le résultat (`.song`, `.video` et toutes tes autres commandes).
@@ -25,7 +30,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🌐 **`.ai` par tes contacts** (option `.publicai on`) : dans une discussion où l'IA est coupée, la personne écrit `.ai` et choisit la durée (jusqu'à 1 h).
 - ♾️ **Consignes perso sans limite de caractères** (`.prompt`, `.perso`) : `.prompt +texte` ajoute à la suite, ou envoie un fichier `.txt` avec la légende `.prompt`.
 - ♾️ **Longueur illimitée par défaut** (`.tokens <n>` pour limiter) ; les longues réponses arrivent en plusieurs messages.
-- 📋 **Menu numéroté** (`.menu`, options 1 à 22 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
+- 📋 **Menu numéroté** (`.menu`, options 1 à 24 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
 - 📖 **`.help`** : toutes les commandes par thème ; **`.help <commande>`** donne le détail, des exemples et les autres noms (ex. `.help tokens`).
 - 🎵 **`.song`** et 🎬 **`.video`** : un titre (ou un lien) → miniature → réponds **1** (fichier MP3 / MP4), **2** (audio / vidéo WhatsApp) ou **3** (**les deux en même temps**). Accessibles **à tout le monde**, pas seulement à toi.
 - 🧠 **Choix du modèle** parmi tous les modèles NVIDIA (liste paginée, recherche, test automatique).
@@ -128,6 +133,9 @@ Le plus simple : envoie **`.menu`** dans ta discussion « Moi » (ou dans n'impo
 | 20 | 🧹 Effacer la mémoire ici |
 | 21 | 📊 Statut & SESSION_ID |
 | 22 | 🌐 Contacts & fichiers (.ai public, .program public, lecture des fichiers) |
+|    | **🛰️ IA spécialisées** |
+| 23 | 💭 Raisonnement en direct (on/off) |
+| 24 | 🎬 Génération image / vidéo (on/off) |
 | 0 | ❌ Fermer le menu |
 
 Le menu affiche la valeur actuelle de chaque réglage (✅ / ⛔, modèle, longueur…) et **reste ouvert** : enchaîne les numéros, tape **menu** pour le revoir et **0** pour le fermer (un message qui n'est pas un numéro le ferme aussi).
@@ -168,7 +176,9 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 | `.discret on/off` | Mode discret |
 | `.signature on/off` | Signature « — Nova 🤖 » sous les réponses de l'assistant |
 | `.reflexion on/off` | Mode réflexion (modèles compatibles) |
-| `.vision on/off` · `.vision <modèle>` | L'IA regarde les images reçues · modèle de vision utilisé |
+| `.vision on/off` · `.vision <modèle>` | L'IA comprend les images, vidéos et audios reçus · modèle de l'IA de compréhension |
+| `.pensee on/off` | Raisonnement en direct : message modifié en temps réel puis supprimé (menu n° 23) |
+| `.generation on/off` | L'IA génère des images et des vidéos avec Cosmos3 Nano (menu n° 24) |
 | `.reglages` · `.reinit` | Voir · remettre par défaut les réglages |
 | `.song <titre ou lien>` | Miniature de la musique, puis **1** = MP3 (fichier) · **2** = audio WhatsApp · **3** = les deux |
 | `.video <titre ou lien>` | Miniature de la vidéo, puis **1** = MP4 (fichier) · **2** = vidéo WhatsApp · **3** = les deux |
@@ -295,6 +305,33 @@ Commandes : **`.ytcookies`** (état + guide) • `.ytcookies test` (vérifier) �
 
 ⚠️ Ne mets jamais `cookies.txt` sur GitHub (il est dans `.gitignore`) : il donne accès à ton compte YouTube.
 
+## 🛰️ IA spécialisées et raisonnement en direct
+
+Trois modèles NVIDIA, une seule conversation : **l'IA par défaut lit ta demande et choisit qui répond.**
+
+| Ta demande | Qui comprend | Qui répond |
+| --- | --- | --- |
+| Une question, une discussion, du code… | IA par défaut (`nvidia/nemotron-3-ultra-550b-a55b`) | la même IA |
+| Une **vidéo / un vocal / une image** + « comprends ça », « résume », « transcris », « que dit-il ? »… | IA par défaut : elle rédige le prompt | **IA de compréhension** (`nvidia/nemotron-3-nano-omni-30b-a3b-reasoning`) |
+| « **Génère** une vidéo de… », « dessine-moi… » | IA par défaut : elle rédige le prompt (en anglais) | **IA de génération** (NVIDIA **Cosmos3 Nano**) : elle t'envoie la vidéo / l'image |
+
+```
+Toi   : [envoie une vidéo]  « Tu peux comprendre cette vidéo ? »
+Bot   : (💭 raisonnement en direct… puis supprimé)
+Bot   : La vidéo montre un chien qui court dans un parc…   ← réponse de l'IA de compréhension
+
+Toi   : « Génère une vidéo d'un chat qui surfe »
+Bot   : (⏳ génération… puis message supprimé)
+Bot   : 🎬 [vidéo]                                          ← envoyée par l'IA de génération
+```
+
+* Les médias reçus (image, vidéo, GIF, note vocale) reçoivent une **référence** (`[vidéo réf:a3f9c1 · 12 s]`) dans la mémoire de l'IA. Ils restent analysables **3 h** (en mémoire du bot) ; après un redémarrage, renvoie le média. Seuls les médias de la **même discussion** sont accessibles.
+* Vidéo : 2 minutes max, audio : 10 minutes max ; le média est réduit avec **ffmpeg** (fourni par `ffmpeg-static`) pour tenir dans la requête (`OMNI_MAX_MB`). Pour l'audio et la vidéo, le modèle impose « pas de raisonnement » et une température à 0 : le raisonnement en direct n'apparaît donc que pour les images et les questions normales.
+* Une **image seule** (sans légende) déclenche une réponse ; une vidéo ou un vocal seul reste en mémoire (sauf un vocal envoyé dans « Moi » avec `.ai` actif, traité comme une question).
+* Génération : Cosmos3 Nano renvoie un MP4 (piste VP9) que le bot convertit en H.264 pour WhatsApp. Une vidéo prend de quelques dizaines de secondes à quelques minutes. Les **contacts** doivent attendre 60 s entre deux générations ; `.generation off` coupe tout. Cosmos applique ses propres filtres de sécurité (refus = message d'erreur clair).
+* L'IA de génération utilise la même clé `NVIDIA_API_KEY` : si NVIDIA répond **404**, l'accès public à `cosmos3-nano` n'est pas activé sur ton compte (voir build.nvidia.com/nvidia/cosmos3-nano).
+* **Raisonnement en direct** (`.pensee on/off`, menu n° 23, **activé par défaut**) : le bot envoie un message « 💭 Réflexion en cours… » et le **modifie toutes les ~2,5 s** avec la fin du raisonnement du modèle, puis le **supprime pour tout le monde** quand la réponse part. Activé, il force le modèle à réfléchir avant chaque réponse (un peu plus lent). Jamais avec `.meai` (l'IA parle à ta place : un message de réflexion trahirait l'automatisme). Le raisonnement est visible par les participants de la discussion tant que la réponse n'est pas arrivée : coupe-le avec `.pensee off` si tu ne veux pas.
+
 ## ⚙️ Variables d'environnement
 
 | Variable | Rôle | Par défaut |
@@ -304,8 +341,13 @@ Commandes : **`.ytcookies`** (état + guide) • `.ytcookies test` (vérifier) �
 | `PAIRING_SITE_URL` | Site d'appairage (le bot y redirige ses visiteurs) | `https://chevalier577pro.github.io/whatsapp-pairing-site` |
 | `MONGODB_URI` | Facultatif : base MongoDB pour garder réglages et mémoire | — |
 | `MONGODB_DB` | Nom de la base MongoDB | `whatsapp_ai_bot` |
-| `NVIDIA_MODEL` | Modèle utilisé au départ | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` |
-| `NVIDIA_VISION_MODEL` | Modèle qui regarde les images (doit accepter les images) | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| `NVIDIA_MODEL` | IA par défaut (générale) | `nvidia/nemotron-3-ultra-550b-a55b` |
+| `NVIDIA_VISION_MODEL` | IA de compréhension d'audio / vidéo / image | `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning` |
+| `OMNI_MAX_MB` | Taille max (Mo) d'un média envoyé à l'IA de compréhension (compressé avec ffmpeg) | `4` |
+| `COSMOS_URL` | Adresse de l'IA de génération (Cosmos3 Nano) | `https://ai.api.nvidia.com/v1/cosmos/nvidia/cosmos3-nano` |
+| `COSMOS_VIDEO_RESOLUTION` · `COSMOS_IMAGE_RESOLUTION` | Résolution (256/480/720 + `_16_9`, `_9_16`, `_1_1`, `_4_3`, `_3_4`) | `480_16_9` · `720_1_1` |
+| `COSMOS_VIDEO_FRAMES` · `COSMOS_FPS` | Durée d'une vidéo = images / FPS (121 / 24 ≈ 5 s) | `121` · `24` |
+| `COSMOS_STEPS` · `COSMOS_TIMEOUT_SECONDS` | Étapes de calcul (0 = défaut du modèle) · délai max d'une génération | `0` · `600` |
 | `NVIDIA_BASE_URL` | Adresse de l'API NVIDIA | `https://integrate.api.nvidia.com/v1` |
 | `OWNER_NAME` | Ton prénom | nom de ton profil WhatsApp |
 | `BOT_NAME` | Nom de l'assistant | `Nova` |
@@ -369,7 +411,7 @@ src/
 ├── heartbeat.js   signal de vie MongoDB (affiché dans /admin du site d'appairage)
 ├── whatsapp/      connexion WhatsApp (Baileys)
 ├── bot/           messages, commandes, menu, mémoire
-├── ai/            client NVIDIA et construction des prompts
+├── ai/            client NVIDIA (réponses en flux), Cosmos (génération), IA spécialisées, prompts
 ├── storage/       stockage fichier ou MongoDB
 ├── media/         .song / .video : recherche YouTube, yt-dlp, ffmpeg
 └── utils/         petits outils (numéros, cache)
@@ -378,6 +420,7 @@ scripts/           téléchargement de yt-dlp (npm install) et hôte GitHub Acti
 test/smoke.js      tests hors ligne (npm test)
 test/features.js   tests des nouveautés (IA, programmation…)
 test/ytauth.js     tests des cookies YouTube
+test/multimodal.js tests des IA spécialisées (compréhension, génération) et du raisonnement en direct
 test/media-e2e.js  test complet .song/.video (choix 1, 2 et 3) avec les vrais outils : node test/media-e2e.js
 ```
 

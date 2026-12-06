@@ -383,6 +383,19 @@ export function createCommands(bot) {
     off: 'Réponses directes et rapides.',
   })
 
+  const liveThinking = switchSetting('liveThinking', {
+    emoji: '💭',
+    label: 'Raisonnement en direct',
+    on: "Pendant que l'IA réfléchit, son raisonnement s'affiche dans un message modifié en temps réel, supprimé dès que la réponse est envoyée (le modèle réfléchit donc avant chaque réponse). Jamais en .meai.",
+    off: "L'IA répond sans afficher son raisonnement.",
+  })
+  const generation = switchSetting('generation', {
+    emoji: '🎬',
+    label: 'Génération d’images et de vidéos',
+    on: "Demande « génère une vidéo / une image… » : l'IA par défaut rédige le prompt et l'IA de génération (Cosmos3 Nano) te l'envoie.",
+    off: 'Plus de génération d’images ni de vidéos.',
+  })
+
   const docsSwitch = switchSetting('docs', {
     emoji: '📎',
     label: 'Lecture des fichiers',
@@ -611,14 +624,14 @@ export function createCommands(bot) {
   /** .vision : l'IA regarde les images reçues (description par un modèle de vision). */
   async function vision({ arg, say }) {
     const a = String(arg || '').trim()
-    const show = () => `👁️ Vision (images) : *${settings.get('vision') ? 'activée ✅' : 'désactivée ⛔'}*\nModèle de vision : *${settings.get('visionModel')}*`
+    const show = () => `👁️ Compréhension des médias (images, vidéos, audios) : *${settings.get('vision') ? 'activée ✅' : 'désactivée ⛔'}*\nIA de compréhension : *${settings.get('visionModel')}*`
     if (!a) {
       return say(`${show()}\n👉 *${P}vision on/off* • *${P}vision <modèle>* pour changer (il doit accepter les images) • *${P}vision reset*`)
     }
     const sw = parseSwitch(a)
     if (sw !== null) {
       settings.set('vision', sw)
-      return say(`${show()}\n${sw ? "Je regarde les images reçues avant de répondre." : 'Les images restent de simples « [image] » pour l’IA.'}`)
+      return say(`${show()}\n${sw ? "Quand tu me le demandes, l'IA de compréhension analyse les images, vidéos et audios reçus." : 'Les images, vidéos et audios reçus restent de simples « [image] » pour l’IA.'}`)
     }
     if (a.toLowerCase() === 'reset') {
       settings.update({ visionModel: DEFAULT_SETTINGS().visionModel, vision: true })
@@ -687,6 +700,9 @@ export function createCommands(bot) {
         `- Signature : ${s.signature ? 'oui' : 'non'}`,
         `- Mode discret : ${s.discreet ? 'oui' : 'non'}`,
         `- Mode réflexion : ${s.reasoning ? 'oui' : 'non'}`,
+        `- Raisonnement en direct : ${s.liveThinking ? 'oui' : 'non'}`,
+        `- Génération d'images / vidéos : ${s.generation ? 'oui' : 'non'}`,
+        `- IA de compréhension (audio / vidéo / image) : ${s.visionModel}`,
         `- Préfixe des commandes : ${P}`,
       ].join('\n'),
     )
@@ -733,8 +749,10 @@ export function createCommands(bot) {
     { cat: 'ia', cmd: 'reset', args: '[tout]', short: 'efface la mémoire de cette discussion', detail: "L'IA oublie la conversation ici ; *tout* : dans toutes les discussions.", examples: ['reset', 'reset tout'] },
     { cat: 'modele', cmd: 'models', args: '[page ou mot]', short: 'liste des modèles NVIDIA', detail: 'Liste des modèles NVIDIA par pages de 15, ou recherche par mot.', examples: ['models', 'models 2', 'models llama'] },
     { cat: 'modele', cmd: 'model', args: '<numéro ou nom>', short: 'choisir le modèle', detail: "Change le modèle de l'IA. Il est testé tout de suite ; s'il ne marche pas, l'ancien revient.", examples: ['model 3', 'model deepseek'] },
-    { cat: 'modele', cmd: 'vision', args: '[on/off ou modèle]', short: "l'IA regarde les images reçues", detail: "Quand on envoie une photo, un modèle de vision la décrit à l'IA, qui peut y réagir et s'en souvenir. *vision <modèle>* change ce modèle, *vision reset* remet celui par défaut.", examples: ['vision', 'vision off', 'vision llama-3.2-90b-vision'] },
+    { cat: 'modele', cmd: 'vision', args: '[on/off ou modèle]', short: "l'IA comprend les images, vidéos et audios reçus", detail: "Quand on envoie une photo, un modèle de vision la décrit à l'IA, qui peut y réagir et s'en souvenir. *vision <modèle>* change ce modèle, *vision reset* remet celui par défaut.", examples: ['vision', 'vision off', 'vision llama-3.2-90b-vision'] },
     { cat: 'modele', cmd: 'reflexion', args: '[on/off]', short: 'réfléchir avant de répondre (plus lent)', detail: 'Les modèles compatibles réfléchissent avant de répondre : plus lent, parfois plus juste.' },
+    { cat: 'modele', cmd: 'pensee', args: '[on/off]', short: "affiche le raisonnement de l'IA en direct (message modifié puis supprimé)", detail: "Pendant que l'IA réfléchit, son raisonnement apparaît dans un message qui se modifie en temps réel ; il est supprimé dès que la réponse est envoyée. Activé par défaut (le modèle réfléchit avant chaque réponse). Jamais utilisé en .meai.", examples: ['pensee off', 'pensee on'] },
+    { cat: 'modele', cmd: 'generation', args: '[on/off]', short: "l'IA génère des images et des vidéos (Cosmos3 Nano)", detail: "Demande « génère-moi une vidéo de… » ou « dessine-moi… » : l'IA par défaut comprend, rédige le prompt, puis l'IA de génération (NVIDIA Cosmos3 Nano) envoie l'image ou la vidéo. Pour comprendre un audio / une vidéo / une image reçue, il suffit de poser la question : l'IA par défaut passe le prompt à l'IA de compréhension (Nemotron 3 Nano Omni) qui répond.", examples: ['generation off', 'generation on'] },
     { cat: 'modele', cmd: 'test', args: '[question]', short: "tester l'IA et son temps de réponse", examples: ['test', 'test Combien font 17 × 23 ?'] },
     { cat: 'perso', cmd: 'perso', args: '<texte>', short: "personnalité de l'IA", examples: ['perso sarcastique mais bienveillant', 'perso reset'] },
     { cat: 'perso', cmd: 'prompt', args: '<texte>', short: "consignes perso (qui tu es, ta façon d'écrire…)", examples: ['prompt Je suis étudiant à Lyon, tutoie tout le monde', 'prompt reset'] },
@@ -799,7 +817,7 @@ export function createCommands(bot) {
       '',
       '💡 *Bon à savoir*',
       settings.get('vision')
-        ? "- Envoie une photo : l'IA la voit et peut en parler."
+        ? "- Envoie une photo, une vidéo ou un vocal puis pose ta question : l'IA de compréhension te répond. Demande-lui de générer une image ou une vidéo : l'IA de génération te l'envoie."
         : `- La vision est coupée : *${P}vision on* pour que l'IA voie les photos.`,
       `- *${P}song* / *${P}video* : réponds *1* (fichier), *2* (WhatsApp) ou *3* (les deux en même temps).`,
       "- Demande un fichier (.html, .txt, .csv…) : l'IA l'envoie en pièce jointe.",
@@ -978,6 +996,13 @@ export function createCommands(bot) {
               `🌐 *Contacts & fichiers*\n- *.ai* par les contacts : ${onOff(settings.get('publicAi'))} (max ${durationText(publicMax())})\n- *.program* par les contacts : ${onOff(settings.get('publicProgram'))}\n- Lecture des fichiers : ${onOff(settings.get('docs'))}\n\n*1.* Contacts : activer .ai\n*2.* Contacts : désactiver .ai\n*3.* Durée max de .ai : 15 min\n*4.* Durée max de .ai : 30 min\n*5.* Durée max de .ai : 1 h\n*6.* Activer .program pour les contacts\n*7.* Désactiver .program pour les contacts\n*8.* Activer la lecture des fichiers\n*9.* Désactiver la lecture des fichiers`,
             ),
         },
+      ],
+    ],
+    [
+      '🛰️ IA spécialisées',
+      [
+        { icon: '💭', label: 'Raisonnement en direct', value: () => yes(settings.get('liveThinking')), run: liveThinking },
+        { icon: '🎬', label: 'Génération image / vidéo', value: () => yes(settings.get('generation')), run: generation },
       ],
     ],
   ]
@@ -1297,6 +1322,15 @@ export function createCommands(bot) {
     think: reasoning,
     vision,
     images: vision,
+    comprendre: vision,
+    pensee: liveThinking,
+    'pensée': liveThinking,
+    live: liveThinking,
+    thinking: liveThinking,
+    generation: generation,
+    'génération': generation,
+    generer: generation,
+    'générer': generation,
     reset: resetMemory,
     oublie: resetMemory,
     test,
