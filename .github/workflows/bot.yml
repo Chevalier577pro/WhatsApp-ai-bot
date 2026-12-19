@@ -83,6 +83,8 @@ jobs:
           VOICE_WHISPER_MODEL: ${{ vars.VOICE_WHISPER_MODEL }}
           VOICE_LANGUAGE: ${{ vars.VOICE_LANGUAGE }}
           VOICE_STT_MODEL: ${{ vars.VOICE_STT_MODEL }}
+          VOICE_CALL_MODEL: ${{ vars.VOICE_CALL_MODEL }}
+          CALL_SILENCE_MS: ${{ vars.CALL_SILENCE_MS }}
           CALL_RING_TIMEOUT: ${{ vars.CALL_RING_TIMEOUT }}
           CALL_MAX_MINUTES: ${{ vars.CALL_MAX_MINUTES }}
         run: node scripts/actions-host.mjs

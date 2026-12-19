@@ -89,6 +89,9 @@ export const config = Object.freeze({
     sttModel: env('VOICE_STT_MODEL', env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning')),
     whisperModel: env('VOICE_WHISPER_MODEL', 'base'),
     language: env('VOICE_LANGUAGE', 'auto'),
+    // Modèle rapide pour les appels (réponse en < 2 s) ; '' = même modèle que le chat
+    model: env('VOICE_CALL_MODEL', 'nvidia/nemotron-3.5-lightning-30b-a3b'),
+    silenceMs: Math.max(200, int('CALL_SILENCE_MS', 600)),
     ringTimeoutSec: Math.max(10, int('CALL_RING_TIMEOUT', 45)),
     maxMinutes: Math.max(1, int('CALL_MAX_MINUTES', 20)),
   }),

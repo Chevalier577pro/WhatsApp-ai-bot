@@ -187,10 +187,10 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
   const dialog = new CallDialog({ client, settings, ownerName: 'Alex', peerName: 'Bob', direction: 'outgoing', language: 'fr' })
   const said = []
   const text = await dialog.greet({ onSentence: (s) => said.push(s) })
-  assert.deepEqual(said, ['Bonjour.', 'Comment ça va ?'])
-  assert.match(text, /Bonjour/)
-  // Les messages de l'IA ne sont visibles que si un tour « user » précède (exigence des modèles)
-  assert.equal(dialog.history.length, 0)
+  assert.deepEqual(said, ['Allô, bonjour !'], 'accueil immédiat, sans attendre le modèle')
+  assert.equal(text, 'Allô, bonjour !')
+  assert.equal(requests.length, 0, 'aucun appel au modèle pour dire bonjour')
+  assert.equal(dialog.history.length, 1)
   assert.match(dialog.system, /Alex/)
   assert.match(dialog.system, /Bob/)
   assert.match(dialog.system, /français/)
@@ -225,6 +225,50 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
   const broken = new CallDialog({ client: { chat: async () => { throw new Error('panne') } }, settings, ownerName: '', peerName: '', log: silent })
   assert.equal(await broken.respond('Coucou'), '')
   assert.equal(broken.history.some((m) => m.content === 'Coucou'), false)
+
+  // Modèle rapide des appels : utilisé en priorité, et bascule sur le modèle du chat s'il est refusé
+  const fastCalls = []
+  const fastClient = {
+    chat: async (args) => {
+      fastCalls.push(args.model)
+      if (args.model === 'fast/model') {
+        const err = new Error('Modèle non accessible (403)')
+        err.status = 403
+        throw err
+      }
+      args.onDelta?.('Oui, ça va.')
+      return { text: 'Oui, ça va.' }
+    },
+  }
+  const fastDialog = new CallDialog({
+    client: fastClient,
+    settings,
+    ownerName: 'Alex',
+    model: 'fast/model',
+    fallbackModel: 'test/model',
+    log: silent,
+  })
+  const fastSaid = []
+  const fastReply = await fastDialog.respond('Ça va ?', { onSentence: (s) => fastSaid.push(s) })
+  assert.equal(fastReply, 'Oui, ça va.')
+  assert.deepEqual(fastCalls, ['fast/model', 'test/model'], 'bascule automatique sur le modèle principal')
+  assert.deepEqual(fastSaid, ['Oui,', 'ça va.'], 'la voix démarre dès la première virgule')
+  await fastDialog.respond('Sûr ?', { onSentence: () => {} })
+  assert.deepEqual(fastCalls, ['fast/model', 'test/model', 'test/model'], 'le modèle refusé n’est plus réessayé')
+  assert.equal(fastDialog.modelBroken, true)
+
+  // Découpage plus rapide : la première virgule lance la voix sans attendre la fin de la phrase
+  const commaClient = {
+    chat: async ({ onDelta }) => {
+      for (const p of ['Bonjour, ', 'je ', 'vais ', 'très ', 'bien ', 'aujourd’hui.']) onDelta(p)
+      return { text: 'Bonjour, je vais très bien aujourd’hui.' }
+    },
+  }
+  const commaDialog = new CallDialog({ client: commaClient, settings, ownerName: '', peerName: '' })
+  const commaSaid = []
+  await commaDialog.respond('Ça va ?', { onSentence: (s) => commaSaid.push(s) })
+  assert.equal(commaSaid[0], 'Bonjour,', 'la première phrase part dès la virgule')
+  assert.equal(commaSaid.join(' '), 'Bonjour, je vais très bien aujourd’hui.')
 
   const sys = callSystemPrompt({ settings, ownerName: 'Alex', direction: 'incoming', peerName: 'Bob' })
   assert.match(sys, /c'est toi qui décroches/)
@@ -632,7 +676,7 @@ await test('Appels : transcription complète envoyée dans « Moi », activée p
   const report = sent[0].text
   assert.match(report, /Appel IA avec Bob terminé/)
   assert.match(report, /Transcription de l’appel/)
-  assert.match(report, /🤖 IA : Bonjour !/, 'accueil transcrit')
+  assert.match(report, /🤖 IA : Allô, bonjour !/, 'accueil transcrit')
   assert.match(report, /👤 Bob : ça va \?/, 'phrase de l’interlocuteur transcrite')
   assert.match(report, /🤖 IA : Oui, très bien\./, 'réponse de l’IA transcrite')
   assert.doesNotMatch(report, /Dernière phrase de l’interlocuteur/, 'pas de doublon avec le résumé')
@@ -658,6 +702,8 @@ await test('Appels : transcription complète envoyée dans « Moi », activée p
 await test('Réglages : transcription activée par défaut', () => {
   const d = new Settings({ get: () => null, set: () => {}, kind: 'test' })
   assert.equal(d.get('callTranscript'), true)
+  assert.equal(d.get('callModel'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
+  assert.equal(d.get('callSilenceMs'), 600, 'fin de phrase détectée en 0,6 s')
 })
 
 // ---------- commandes & réglages ----------
@@ -780,6 +826,28 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   await up(incoming(self, '.help transcription', { fromMe: true }))
   assert.match(last(), /\.transcription\* \[on\/off\]/)
   assert.match(last(), /désactivable avec \.transcription off/)
+
+  // .modelappel : modèle rapide des appels
+  await up(incoming(self, '.modelappel', { fromMe: true }))
+  assert.match(last(), /Modèle des appels vocaux/)
+  assert.match(last(), /nemotron-3\.5-lightning-30b-a3b/)
+  await up(incoming(self, '.modelappel google\/gemma-3-4b-it', { fromMe: true }))
+  assert.equal(settings.get('callModel'), 'google/gemma-3-4b-it')
+  assert.match(last(), /google\/gemma-3-4b-it/)
+  await up(incoming(self, '.modelappel auto', { fromMe: true }))
+  assert.equal(settings.get('callModel'), '')
+  assert.match(last(), /comme le chat/)
+  await up(incoming(self, '.modelappel nvidia\/nemotron-3.5-bolt-e4b', { fromMe: true }))
+  assert.equal(settings.get('callModel'), 'nvidia/nemotron-3.5-bolt-e4b')
+  await up(incoming(self, '.help modelappel', { fromMe: true }))
+  assert.match(last(), /modèle rapide à part/)
+  assert.match(last(), /bascule tout seul sur le modèle habituel/)
+
+  // .menu : le modèle des appels et la transcription sont réglables
+  await up(incoming(self, '.menu', { fromMe: true }))
+  assert.match(last(), /Transcription des appels dans « Moi »/)
+  assert.match(last(), /Modèle rapide des appels/)
+  await up(incoming(self, '0', { fromMe: true }))
 
   // .voix : liste puis choix par numéro et par nom
   await up(incoming(self, '.voix', { fromMe: true }))

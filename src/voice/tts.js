@@ -126,6 +126,7 @@ export class LocalTTS {
     this.log = log
     this.ffmpegConfig = ffmpegPath
     this._ffmpeg = undefined // undefined = pas encore cherché, null = introuvable
+    this.cache = new Map() // petites répliques réutilisées (accueil « Allô ? »…) : voix + texte -> PCM
   }
 
   async #ffmpegBin() {
@@ -154,6 +155,13 @@ export class LocalTTS {
   async synthesize(text, voice, { timeoutMs = 40_000 } = {}) {
     const parts = splitForSpeech(text)
     if (!parts.length) return Buffer.alloc(0)
+    const cacheKey = `${voiceKey(voice)}|${parts.join(' ')}`
+    if (this.cache.has(cacheKey)) {
+      const hit = this.cache.get(cacheKey)
+      this.cache.delete(cacheKey)
+      this.cache.set(cacheKey, hit) // remis en tête (LRU simple)
+      return hit
+    }
     const { preset, bin, modelPath } = await this.prepare(voice)
     // Chaque voix Piper a son propre taux d'échantillonnage (tom est en 44,1 kHz, les autres en 22,05 kHz).
     const sampleRate = PIPER_MODELS[preset.model]?.sampleRate || 22050
@@ -166,7 +174,11 @@ export class LocalTTS {
     const raw = Buffer.concat(pieces)
     if (!raw.length) return Buffer.alloc(0)
     const converted = await this.#to16k(raw, preset, effects, sampleRate)
-    // Sécurité : un petit fondu de 10 ms au début/à la fin évite les clics
+    // Un petit fondu de 10 ms au début/à la fin évite les clics ; cache borné (24 répliques)
+    if (parts.join(' ').length <= 120) {
+      this.cache.set(cacheKey, converted)
+      if (this.cache.size > 24) this.cache.delete(this.cache.keys().next().value)
+    }
     return converted
   }
 

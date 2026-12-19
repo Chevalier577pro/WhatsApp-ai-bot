@@ -40,6 +40,8 @@ export const DEFAULT_SETTINGS = () => ({
   publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion
   voice: DEFAULT_VOICE, // voix de l'IA au téléphone (femme, homme, alien, robot…)
   callLanguage: config.voice?.language || 'auto', // langue parlée pendant les appels
+  callModel: config.voice?.model || '', // modèle rapide des appels ('' = même modèle que le chat)
+  callSilenceMs: config.voice?.silenceMs || 600, // silence qui marque la fin d'une phrase au téléphone
   callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
   callBargeIn: true, // on peut couper la parole à l'IA pendant qu'elle parle
   callTranscript: true, // envoie dans « Moi » la transcription complète de chaque appel IA (question + réponse)

@@ -95,12 +95,15 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
     .join('\n')
 }
 
-/**
- * Gère les tours de parole de l'IA pendant un appel : historique court + génération en flux
- * découpée en phrases (chaque phrase part à la voix dès qu'elle est complète).
- */
+const MODEL_ERRORS = new Set([400, 403, 404, 410, 422])
+
+/** Erreur qui signifie « ce modèle ne marche pas / n'est pas accessible » (et non une panne réseau). */
+export function isModelError(err) {
+  return !!err && (MODEL_ERRORS.has(Number(err.status)) || err.kind === 'model')
+}
+
 export class CallDialog {
-  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', log, maxHistory = 24 }) {
+  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', log, maxHistory = 24 }) {
     this.client = client // NvidiaClient (chat)
     this.settings = settings
     this.ownerName = ownerName
@@ -109,6 +112,8 @@ export class CallDialog {
     this.timeZone = timeZone
     this.language = language
     this.modelOverride = model
+    this.fallbackModelOverride = fallbackModel
+    this.modelBroken = false
     this.log = log
     this.maxHistory = maxHistory
     this.history = [] // { role: 'user' | 'assistant', content }
@@ -117,6 +122,10 @@ export class CallDialog {
 
   get model() {
     return this.modelOverride || this.settings.get('model')
+  }
+
+  get fallbackModel() {
+    return this.fallbackModelOverride || this.settings.get('model')
   }
 
   /** Ajoute une phrase dite par l'IA (ex : message d'accueil) dans l'historique. */
@@ -139,11 +148,29 @@ export class CallDialog {
     while (this.history.length && this.history[0].role !== 'user') this.history.shift()
   }
 
+  /**
+   * Extrait la première phrase au plus vite : en plus des ponctuations fortes, on coupe à la
+   * première virgule dès qu'elle suit quelques mots (« Bonjour, … », « Oui, … ») pour que la voix
+   * commence à parler sans attendre la fin de la phrase. Le reste du texte continue normalement.
+   */
+  #takeFirst(buffer) {
+    const m = buffer.match(/^([^,;:]{2,60}),\s+/)
+    if (m) {
+      const before = m[1].trim()
+      const next = buffer.charAt(m[0].length)
+      if (!/\d$/.test(before) && !/\d/.test(next) && /\p{L}/u.test(before) && before.split(/\s+/).length <= 8) {
+        return { sentences: [`${before},`], rest: buffer.slice(m[0].length) }
+      }
+    }
+    return null
+  }
+
   /** Génère une réponse en flux et envoie chaque phrase complète à onSentence. */
   async #stream(messages, onSentence) {
     let buffer = ''
     let spoken = ''
     let sentenceIndex = 0
+    let emitted = 0
     const say = (s) => {
       spoken += (spoken ? ' ' : '') + s
       try {
@@ -151,26 +178,54 @@ export class CallDialog {
       } catch {}
     }
     const flush = (final = false) => {
-      const { sentences, rest } = takeSentences(buffer)
+      if (!final && emitted === 0) {
+        const first = this.#takeFirst(buffer)
+        if (first) {
+          buffer = first.rest
+          for (const s of first.sentences) say(s)
+          emitted++
+        }
+      }
+      const { sentences, rest } = takeSentences(buffer, emitted === 0 ? { maxLen: 90 } : {})
       buffer = rest
       for (const s of sentences) say(s)
+      emitted += sentences.length
       if (final && buffer.trim()) {
         const tail = buffer.trim()
         buffer = ''
         if (/[\p{L}\p{N}]/u.test(tail)) say(tail)
       }
     }
-    const res = await this.client.chat({
-      model: this.model,
-      messages,
-      temperature: 0.8,
-      maxTokens: 220,
-      reasoning: false,
-      onDelta: (piece) => {
-        buffer += piece
-        flush(false)
-      },
-    })
+    // Modèle rapide des appels ; si le modèle ne répond pas (accès refusé, introuvable), on bascule
+    // une fois sur le modèle principal au lieu de laisser un blanc.
+    let model = this.modelBroken ? this.fallbackModel : this.model
+    let triedFallback = this.modelBroken
+    let res = null
+    while (true) {
+      try {
+        res = await this.client.chat({
+          model,
+          messages,
+          temperature: 0.8,
+          maxTokens: 180,
+          reasoning: false,
+          onDelta: (piece) => {
+            buffer += piece
+            flush(false)
+          },
+        })
+        break
+      } catch (err) {
+        if (!spoken && !triedFallback && this.fallbackModel && this.fallbackModel !== model && isModelError(err)) {
+          this.log?.warn?.({ model, fallback: this.fallbackModel, err: err?.message }, 'Modèle d’appel indisponible : bascule sur le modèle principal')
+          this.modelBroken = true
+          model = this.fallbackModel
+          triedFallback = true
+          continue
+        }
+        throw err
+      }
+    }
     const full = String(res?.text || spoken).trim()
     if (!full) return ''
     if (!spoken) {
@@ -183,29 +238,18 @@ export class CallDialog {
     return { full, spoken: spoken || full }
   }
 
-  /** Commence l'appel : petite phrase de bienvenue générée (non stockée comme message reçu). */
+  /**
+   * Commence l'appel : salutation immédiate (aucun appel au modèle, donc zéro latence au décroché).
+   * Le reste de la conversation est généré par le modèle rapide.
+   */
   async greet({ onSentence } = {}) {
-    const instruction =
-      this.direction === 'outgoing'
-        ? "(L'appel vient de sonner chez ton interlocuteur et il vient de décrocher. Dis bonjour en une seule phrase très courte et naturelle, par exemple « Allô, bonjour ! ».)"
-        : "(L'appel entrant vient d'être accepté. Décroche avec une salutation brève et naturelle, par exemple « Allô ? ».)"
-    const messages = [{ role: 'system', content: this.system }, ...this.history, { role: 'user', content: instruction }]
+    const line = this.direction === 'outgoing' ? 'Allô, bonjour !' : 'Allô ?'
+    this.greeting = line
     try {
-      const res = await this.#stream(messages, onSentence)
-      if (res?.full) {
-        this.history.push({ role: 'assistant', content: res.full })
-        this.#trim()
-      }
-      return res?.spoken || ''
-    } catch (err) {
-      this.log?.warn?.({ err: err?.message }, 'Accueil IA pendant l’appel impossible')
-      const fallback = this.direction === 'outgoing' ? 'Allô, bonjour !' : 'Allô ?'
-      try {
-        onSentence?.(fallback, 0)
-      } catch {}
-      this.history.push({ role: 'assistant', content: fallback })
-      return fallback
-    }
+      onSentence?.(line, 0)
+    } catch {}
+    this.history.push({ role: 'assistant', content: line })
+    return line
   }
 
   /**
@@ -217,7 +261,10 @@ export class CallDialog {
     const userText = String(text ?? '').trim()
     if (!userText) return ''
     this.history.push({ role: 'user', content: userText })
-    const messages = [{ role: 'system', content: this.system }, ...this.history.slice(-this.maxHistory)]
+    const history = this.history.slice(-this.maxHistory)
+    // Les messages de l'IA ne sont valides que si un tour « user » précède
+    if (history[0]?.role !== 'user') history.unshift({ role: 'user', content: `(L'appel a commencé par : ${this.greeting || 'Allô ?'})` })
+    const messages = [{ role: 'system', content: this.system }, ...history]
     try {
       const res = await this.#stream(messages, onSentence)
       if (res?.full) {

@@ -15,14 +15,14 @@ export const FRAME_MS = 60
 export const FRAME_BYTES = 1920 // 60 ms de s16le mono 16 kHz
 
 export const CALL_DEFAULTS = {
-  silenceMs: 900, // silence qui marque la fin d'une phrase
+  silenceMs: 600, // silence qui marque la fin d'une phrase (600 ms = réactif comme ChatGPT)
   threshold: 0.016, // niveau RMS d'une trame « voix »
-  bargeInMs: 360, // durée de parole qui coupe l'IA
+  bargeInMs: 320, // durée de parole qui coupe l'IA
   bargeIn: true,
   minUtteranceMs: 240,
-  maxUtteranceMs: 20_000,
+  maxUtteranceMs: 15_000,
   maxDurationMs: 20 * 60_000,
-  idleMs: 120_000, // raccroche après ce temps sans parole de l'interlocuteur
+  idleMs: 45_000, // raccroche après ce temps sans parole de l'interlocuteur
   greeting: true,
   goodbye: 'Bon, je vais te laisser. Bonne journée, à bientôt !',
 }
@@ -55,6 +55,8 @@ export class CallSession extends EventEmitter {
     this.captureSilenceMs = 0
     this.captureSpeech = false
     this.pcmCarry = null // morceaux de 20 ms en attente d'une trame complète de 60 ms
+    this.noiseFloor = 0.003 // bruit de fond estimé (RMS), seuil de parole adaptatif
+    this.turn = null // mesure de latence du tour en cours
 
     this.speech = new SpeechQueue({
       synth: (text) => this.tts.synthesize(text, this.voice),
@@ -62,7 +64,10 @@ export class CallSession extends EventEmitter {
       stop: () => this.media.stopPlayback(),
       log,
     })
-    this.speech.on('speaking', (text) => this.emit('speaking', text))
+    this.speech.on('speaking', (text) => {
+      this.#markAudio()
+      this.emit('speaking', text)
+    })
     this.speech.on('error', (err) => this.emit('error', err))
 
     this._onPcm = (chunk) => this.#onPcm(chunk)
@@ -141,7 +146,11 @@ export class CallSession extends EventEmitter {
   }
 
   #onFrame(frame) {
-    const voiced = rms(frame) >= this.cfg.threshold
+    const level = rms(frame)
+    // Seuil adaptatif : au-dessus du bruit de fond (plafonné) pour ne pas partir sur un « hum »
+    const minLevel = Math.max(this.cfg.threshold || 0, Math.min(0.024, (this.noiseFloor || 0) * 3))
+    const voiced = level >= minLevel
+    if (!voiced && !this.capturing) this.noiseFloor = Math.max(0.001, Math.min(0.008, (this.noiseFloor || 0.003) * 0.95 + level * 0.05))
     const busy = this.busy
 
     if (this.capturing) {
@@ -223,12 +232,30 @@ export class CallSession extends EventEmitter {
 
   #enqueueUtterance(pcm) {
     const gen = this.generation
+    const turn = { endedAt: performance.now(), sttMs: null, llmMs: null, ttsMs: null, firstAudioMs: null }
+    this.turn = turn
     this.chain = this.chain
-      .then(() => this.#processUtterance(pcm, gen))
+      .then(() => this.#processUtterance(pcm, gen, turn))
       .catch((err) => this.log?.warn?.({ err: err?.message }, 'Traitement d’une phrase impossible'))
   }
 
-  async #processUtterance(pcm, gen) {
+  /** La voix de l'IA vient de commencer : on mesure le délai total depuis la fin de la phrase. */
+  #markAudio() {
+    const turn = this.turn
+    if (!turn || turn.firstAudioMs != null) return
+    turn.firstAudioMs = performance.now() - turn.endedAt
+    turn.ttsMs = Math.max(0, turn.firstAudioMs - (turn.sttMs || 0) - (turn.llmMs || 0))
+    const timing = {
+      sttMs: Math.round(turn.sttMs || 0),
+      llmMs: Math.round(turn.llmMs || 0),
+      ttsMs: Math.round(turn.ttsMs || 0),
+      totalMs: Math.round(turn.firstAudioMs),
+    }
+    this.log?.info?.(timing, 'Appel : délai avant la voix de l’IA')
+    this.emit('latency', timing)
+  }
+
+  async #processUtterance(pcm, gen, turn) {
     if (this.ended || gen !== this.generation) return
     this.emit('listening', pcm)
     let text = ''
@@ -240,6 +267,7 @@ export class CallSession extends EventEmitter {
     }
     if (this.ended || gen !== this.generation) return
     if (!text) return
+    turn.sttMs = performance.now() - turn.endedAt
     this.emit('transcript', { role: 'user', text })
     try {
       this.onTranscript?.('user', text)
@@ -247,10 +275,12 @@ export class CallSession extends EventEmitter {
     this.generating = true
     let reply = ''
     let spoken = ''
+    const startedAt = performance.now()
     try {
       reply = await this.dialog.respond(text, {
         onSentence: (sentence) => {
           if (this.ended || gen !== this.generation) return
+          if (turn.llmMs == null) turn.llmMs = performance.now() - startedAt
           spoken += (spoken ? ' ' : '') + sentence
           this.speech.say(sentence)
         },

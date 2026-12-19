@@ -213,6 +213,37 @@ export function createCommands(bot) {
     )
   }
 
+  // Modèles rapides conseillés pour les appels (réponse vocale en quelques secondes)
+  const CALL_MODELS = ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3.5-bolt-e4b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'google/gemma-3-4b-it', 'z-ai/glm-5.3-flash']
+
+  /** .modelappel [modèle|auto] : choisit le modèle rapide utilisé pendant les appels vocaux. */
+  async function modelCallCmd({ arg, say }) {
+    const a = String(arg || '').trim()
+    const current = settings.get('callModel') || ''
+    if (!a) {
+      return say(
+        [
+          `⚡ *Modèle des appels vocaux* : ${current ? `\`${current}\`` : '_comme le chat (plus lent)_'}`,
+          '',
+          'Pour répondre vite au téléphone, l’appel utilise un modèle rapide à part (réponses courtes).',
+          'Modèles conseillés :',
+          ...CALL_MODELS.map((m) => `- \`${m}\``),
+          '',
+          `👉 *${P}modelappel <nom>* pour changer • *${P}modelappel auto* pour utiliser le modèle du chat.`,
+          "_S'il n'est pas accessible, l'appel bascule tout seul sur ton modèle habituel._",
+        ].join('\n'),
+      )
+    }
+    if (/^(auto|defaut|défaut|reset|meme|même|chat)$/i.test(a)) {
+      settings.set('callModel', '')
+      return say(`⚡ Modèle des appels : *comme le chat* (${settings.get('model')}).\n_Les réponses au téléphone peuvent être plus lentes._`)
+    }
+    settings.set('callModel', a)
+    return say(
+      `⚡ Modèle des appels vocaux : \`${a}\` ✅\n_Utilisé aux prochains appels (réponses courtes). Si ce modèle n'est pas accessible, l'appel bascule sur ${settings.get('model')}._`,
+    )
+  }
+
   /** .aicall [numéro|nom|stop|statut] : passe un vrai appel WhatsApp et l'IA parle à la voix. */
   async function aiCall({ t, arg, say }) {
     const a = String(arg || '').trim()
@@ -866,6 +897,7 @@ export function createCommands(bot) {
         `- Génération d'images / vidéos : ${s.generation ? 'oui' : 'non'}`,
         `- IA de compréhension (audio / vidéo / image) : ${s.visionModel}`,
         `- Voix de l'IA au téléphone : ${voicePreset(s.voice).emoji} ${voicePreset(s.voice).label} (${P}voix pour changer)`,
+        `- Modèle des appels vocaux : ${s.callModel ? `\`${s.callModel}\`` : 'comme le chat'} (${P}modelappel)`,
         `- Appels IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'} • ${P}autoaicall dans une discussion, ${P}aicall pour appeler`,
         `- Transcription des appels dans « Moi » : ${s.callTranscript ? 'oui' : 'non'} (${P}transcription)`,
         `- Préfixe des commandes : ${P}`,
@@ -948,6 +980,15 @@ export function createCommands(bot) {
       detail:
         "À la fin de chaque appel IA (reçu ou passé), le bot t'envoie dans « Moi » ce que l'interlocuteur a dit et ce que l'IA a répondu, en plus du résumé. Activé par défaut ; désactivable avec .transcription off.",
       examples: ['transcription', 'transcription off', 'transcription on'],
+    },
+    {
+      cat: 'appels',
+      cmd: 'modelappel',
+      args: '[modèle|auto]',
+      short: 'modèle rapide utilisé au téléphone',
+      detail:
+        "Pendant les appels, l'IA utilise un modèle rapide à part (réponses courtes et immédiates) pour ne pas faire attendre l'interlocuteur. Tape .modelappel pour voir le modèle actuel et les modèles conseillés, .modelappel <nom> pour le changer, .modelappel auto pour reprendre le modèle du chat. Si le modèle choisi n'est pas accessible, l'appel bascule tout seul sur le modèle habituel.",
+      examples: ['modelappel', 'modelappel nvidia/nemotron-3.5-bolt-e4b', 'modelappel auto'],
     },
     { cat: 'modele', cmd: 'models', args: '[page ou mot]', short: 'liste des modèles NVIDIA', detail: 'Liste des modèles NVIDIA par pages de 15, ou recherche par mot.', examples: ['models', 'models 2', 'models llama'] },
     { cat: 'modele', cmd: 'model', args: '<numéro ou nom>', short: 'choisir le modèle', detail: "Change le modèle de l'IA. Il est testé tout de suite ; s'il ne marche pas, l'ancien revient.", examples: ['model 3', 'model deepseek'] },
@@ -1239,6 +1280,12 @@ export function createCommands(bot) {
           value: () => yes(settings.get('callTranscript')),
           run: callTranscriptCmd,
         },
+        {
+          icon: '⚡',
+          label: 'Modèle rapide des appels',
+          value: () => (settings.get('callModel') ? `_${String(settings.get('callModel')).split('/').pop()}_` : '_comme le chat_'),
+          run: modelCallCmd,
+        },
       ],
     ],
   ]
@@ -1523,6 +1570,10 @@ export function createCommands(bot) {
     transcript: callTranscriptCmd,
     transcripts: callTranscriptCmd,
     transcrire: callTranscriptCmd,
+    modelappel: modelCallCmd,
+    modelappels: modelCallCmd,
+    modeleappel: modelCallCmd,
+    callmodel: modelCallCmd,
     stop: stopHere,
     stopall: stopAll,
     actifs: listActive,

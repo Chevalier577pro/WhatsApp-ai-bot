@@ -250,11 +250,19 @@ export class CallService extends EventEmitter {
     return this._preparing
   }
 
-  /** Prépare les outils vocaux en arrière-plan (au démarrage / à la connexion). */
+  /** Prépare les outils vocaux en arrière-plan (au démarrage / à la connexion) et pré-synthétise l'accueil. */
   warmup() {
     if (this._prepared) return
     this.prepare({ silent: true })
-      .then(() => this.log?.info?.('📞 Voix et reconnaissance vocale prêtes (hors ligne).'))
+      .then(async () => {
+        // L'accueil est pré-synthétisé pour que l'IA parle dès le décroché (zéro attente du modèle ni de Piper)
+        try {
+          const voice = this.settings?.get?.('voice') || 'femme'
+          await this.tts.synthesize('Allô ?', voice)
+          await this.tts.synthesize('Allô, bonjour !', voice)
+        } catch {}
+        this.log?.info?.('📞 Voix et reconnaissance vocale prêtes (hors ligne).')
+      })
       .catch((err) => this.log?.warn?.({ err: err?.message }, 'Préparation des outils vocaux impossible'))
   }
 
@@ -461,6 +469,8 @@ export class CallService extends EventEmitter {
       direction,
       timeZone: this.settings.get('timeZone') || this.config?.timeZone || 'Europe/Paris',
       language: this.settings.get('callLanguage') || 'auto',
+      model: this.settings.get('callModel') || '',
+      fallbackModel: this.settings.get('model') || '',
       log: this.log,
     })
     const session = new CallSession({
@@ -473,6 +483,7 @@ export class CallService extends EventEmitter {
       config: {
         greeting: !!this.settings.get('callGreeting'),
         bargeIn: !!this.settings.get('callBargeIn'),
+        silenceMs: Math.max(200, Number(this.settings.get('callSilenceMs')) || 600),
         maxDurationMs: Math.max(1, this.vc.maxMinutes || 20) * 60_000,
       },
     })
