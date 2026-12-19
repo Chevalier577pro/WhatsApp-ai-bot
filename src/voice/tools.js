@@ -70,24 +70,69 @@ function shared(key, fn) {
   return p
 }
 
-/** Extrait une archive .tar.gz (implémentation minimale, chemins sécurité inclus). */
+/** Extrait une archive .tar.gz (fichiers, dossiers et liens symboliques ; chemins sécurisés). */
 export function extractTarGz(gzBuffer, destDir) {
   const tar = zlib.gunzipSync(gzBuffer)
+  const root = path.resolve(destDir)
+  const links = [] // les liens sont créés après l'extraction (leur cible peut arriver plus loin dans l'archive)
   let off = 0
   while (off + 512 <= tar.length) {
     const rawName = tar.toString('utf8', off, off + 100).replace(/\0.*$/, '')
     if (!rawName) break
     const size = parseInt(tar.toString('ascii', off + 124, off + 136).replace(/\0.*$/, '').trim() || '0', 8) || 0
     const type = tar.toString('ascii', off + 156, off + 157)
+    const linkRaw = tar.toString('utf8', off + 157, off + 257).replace(/\0.*$/, '')
     const prefix = tar.toString('utf8', off + 345, off + 500).replace(/\0.*$/, '')
     const full = (prefix ? `${prefix}/` : '') + rawName
     const safe = full.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.' && p !== '..').join('/')
-    if (safe && (type === '0' || type === '\0' || type === '7')) {
-      const out = path.join(destDir, safe)
-      fs.mkdirSync(path.dirname(out), { recursive: true })
-      fs.writeFileSync(out, tar.subarray(off + 512, off + 512 + size), { mode: 0o755 })
+    if (safe) {
+      const out = path.join(root, safe)
+      if (type === '0' || type === '\0' || type === '7') {
+        fs.mkdirSync(path.dirname(out), { recursive: true })
+        fs.writeFileSync(out, tar.subarray(off + 512, off + 512 + size), { mode: 0o755 })
+      } else if (type === '5') {
+        fs.mkdirSync(out, { recursive: true })
+      } else if (type === '2' || type === '1') {
+        // Les archives Linux de Piper et whisper.cpp contiennent des liens symboliques
+        // (ex : libespeak-ng.so.1 -> libespeak-ng.so.1.52.0.1) : sans eux, les binaires ne démarrent pas.
+        const linkSafe = linkRaw.replace(/\\/g, '/').split('/').filter((p) => p && p !== '.' && p !== '..').join('/')
+        const target = type === '2' ? path.resolve(path.dirname(out), linkRaw) : path.join(root, linkSafe)
+        if (linkSafe && (target === root || target.startsWith(root + path.sep))) links.push({ out, target, type, linkRaw })
+      }
     }
     off += 512 + Math.ceil(size / 512) * 512
+  }
+  // Les liens peuvent pointer vers un autre lien (créé plus tard) : plusieurs passes si les liens symboliques échouent.
+  let pending = links
+  for (let pass = 0; pass < 5 && pending.length; pass++) {
+    const next = []
+    for (const item of pending) {
+      const { out, target, type, linkRaw } = item
+      fs.mkdirSync(path.dirname(out), { recursive: true })
+      fs.rmSync(out, { force: true })
+      if (type === '1') {
+        try {
+          fs.linkSync(target, out)
+          continue
+        } catch {
+          next.push(item)
+          continue
+        }
+      }
+      try {
+        // Lien relatif recréé tel quel : le dossier reste déplaçable
+        fs.symlinkSync(linkRaw, out)
+        continue
+      } catch {}
+      // Windows sans privilège de lien symbolique : on copie le fichier cible à la place
+      try {
+        fs.copyFileSync(target, out)
+      } catch {
+        next.push(item)
+      }
+    }
+    if (next.length === pending.length) break
+    pending = next
   }
 }
 
@@ -111,7 +156,9 @@ export function ensurePiper(opts = {}) {
 
 async function installPiper({ log } = {}) {
   const bin = piperBinary()
-  if (exists(bin)) return bin
+  // Sur Linux, le binaire a besoin de ses bibliothèques partagées à côté de lui (extraites avec les liens symboliques)
+  const usable = () => exists(bin) && (process.platform !== 'linux' || exists(path.join(path.dirname(bin), 'libespeak-ng.so.1')))
+  if (usable()) return bin
   const assets = {
     win32: 'piper_windows_amd64.zip',
     linux: process.arch === 'arm64' ? 'piper_linux_aarch64.tar.gz' : 'piper_linux_x86_64.tar.gz',
@@ -151,7 +198,9 @@ export function ensureWhisper(opts = {}) {
 
 async function installWhisper({ log } = {}) {
   const bin = whisperBinary()
-  if (exists(bin)) return bin
+  // Sur Linux, whisper-cli a besoin de libwhisper.so.1 et des autres bibliothèques à côté de lui
+  const usable = () => exists(bin) && (process.platform !== 'linux' || exists(path.join(path.dirname(bin), 'libwhisper.so.1')))
+  if (usable()) return bin
   let asset
   if (process.platform === 'win32') asset = 'whisper-bin-x64.zip'
   else if (process.platform === 'linux') asset = process.arch === 'arm64' ? 'whisper-bin-ubuntu-arm64.tar.gz' : 'whisper-bin-ubuntu-x64.tar.gz'
@@ -167,13 +216,16 @@ async function installWhisper({ log } = {}) {
     else extractTarGz(buf, tmpDir)
     const found = findFile(tmpDir, path.basename(bin), 5)
     if (!found) throw new Error('binaire whisper-cli introuvable après extraction')
-    // On déplace tout le dossier du binaire (les .dll / .so sont à côté)
-    await fsp.rm(path.dirname(bin), { recursive: true, force: true }).catch(() => {})
-    await fsp.mkdir(path.dirname(bin), { recursive: true })
+    // On déplace tout le dossier du binaire (les .dll / .so et leurs liens symboliques sont à côté)
+    const destDir = path.dirname(bin)
     const srcDir = path.dirname(found)
-    for (const entry of await fsp.readdir(srcDir, { withFileTypes: true })) {
-      if (!entry.isFile()) continue
-      await fsp.copyFile(path.join(srcDir, entry.name), path.join(path.dirname(bin), entry.name))
+    await fsp.rm(destDir, { recursive: true, force: true }).catch(() => {})
+    await fsp.mkdir(path.dirname(destDir), { recursive: true })
+    try {
+      await fsp.rename(srcDir, destDir)
+    } catch {
+      // Si le renommage échoue (autre volume…), copie récursive en conservant les liens symboliques
+      await fsp.cp(srcDir, destDir, { recursive: true, verbatimSymlinks: true })
     }
     await fsp.chmod(bin, 0o755).catch(() => {})
     if (!exists(bin)) throw new Error('whisper-cli ne démarre pas')

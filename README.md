@@ -218,7 +218,7 @@ Le bot passe et répond à de **vrais appels vocaux WhatsApp** (pas de lien, pas
 - **Appels sortants** : la personne appelée doit décrocher sur son téléphone (sonnerie max `CALL_RING_TIMEOUT`, 45 s par défaut) ; le premier message te dit si elle a décroché, raccroché ou si elle n'a pas répondu. L'IA ne peut pas appeler « Moi » ni un groupe.
 - **Gratuit à 100 %** : dès que le bot se connecte (en arrière-plan), il télécharge tout seul dans `bin/voice/` Piper, whisper.cpp et les modèles français (~60 Mo par voix, ~60 Mo pour l'écoute `base`) — **1 à 2 min une seule fois** (ensuite c'est réutilisé ; si tu changes de voix, seule la nouvelle voix se télécharge au premier appel avec elle). Ensuite tout tourne en local, sans limite de durée ni de nombre d'appels.
 - ⚠️ **Sur GitHub Actions**, le disque est effacé à chaque run (~6 h) : ces téléchargements (~250 Mo) se refont en arrière-plan au démarrage de chaque run. Le service d'appels se rebranche tout seul après chaque relais ; un appel en cours est coupé au relais (~30 s de coupure toutes les ~6 h).
-- Prérequis : **Node.js 20+** (déjà demandé), Linux x64 ou Windows (`node-datachannel` est natif ; GitHub Actions `ubuntu-latest` convient). Un seul bot/appel par contact à la fois, 3 appels simultanés au maximum.
+- Prérequis : **Node.js 20+** (déjà demandé), Linux x64 ou Windows (`node-datachannel` est natif ; GitHub Actions `ubuntu-latest` convient). Sur un Linux perso, `libgomp1` est nécessaire pour whisper.cpp (`sudo apt install libgomp1`, déjà présent sur les runners GitHub et la plupart des distributions). Un seul bot/appel par contact à la fois, 3 appels simultanés au maximum.
 
 ### 📎 Fichiers et images lus par l'IA
 

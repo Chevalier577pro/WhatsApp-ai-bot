@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs/promises'
 import { EventEmitter } from 'node:events'
+import { gzipSync } from 'node:zlib'
 
 import { KVStore } from '../src/storage/kv.js'
 import { Settings } from '../src/settings.js'
@@ -26,6 +27,7 @@ import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
 import { formatCallDuration, parseCallNumber } from '../src/voice/service.js'
+import { extractTarGz, WHISPER_MODELS, normalizeWhisperSize } from '../src/voice/tools.js'
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => silent }
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -605,6 +607,53 @@ await test('Appels : numéros tapés, durée et réglages par défaut', () => {
   assert.ok(d.get('voice'))
   assert.equal(d.get('callBargeIn'), true)
   assert.equal(d.isCallEnabled(['x@s.whatsapp.net']), false)
+})
+
+// Entrée d'archive tar (en-tête 512 octets + contenu aligné).
+function tarEntry(name, { type = '0', data = Buffer.alloc(0), link = '' } = {}) {
+  const h = Buffer.alloc(512)
+  h.write(name, 0, 'utf8')
+  h.write('0000755\0', 100, 'ascii')
+  h.write('0000000\0', 108, 'ascii')
+  h.write('0000000\0', 116, 'ascii')
+  h.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 'ascii')
+  h.write(`${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`, 136, 'ascii')
+  h.write('        ', 148, 'ascii')
+  h.write(type, 156, 'ascii')
+  if (link) h.write(link, 157, 'utf8')
+  h.write('ustar\0', 257, 'ascii')
+  h.write('00', 263, 'ascii')
+  let sum = 0
+  for (const b of h) sum += b
+  h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii')
+  const body = Buffer.alloc(Math.ceil(data.length / 512) * 512)
+  data.copy(body)
+  return Buffer.concat([h, body])
+}
+
+await test('Outils : extraction .tar.gz conserve les liens symboliques (Piper / whisper Linux)', async () => {
+  const dir = path.join(tmp, 'tar-test')
+  const payload = Buffer.from('contenu-lib')
+  const tar = Buffer.concat([
+    tarEntry('pkg/libreal.so.1.0', { data: payload }),
+    tarEntry('pkg/libreal.so.1', { type: '2', link: 'libreal.so.1.0' }),
+    tarEntry('pkg/libreal.so', { type: '2', link: 'libreal.so.1' }),
+    tarEntry('pkg/hard.so', { type: '1', link: 'pkg/libreal.so.1.0' }),
+    tarEntry('pkg/sub/', { type: '5' }),
+  ])
+  extractTarGz(gzipSync(tar), dir)
+  assert.equal(await fs.readFile(path.join(dir, 'pkg/libreal.so.1.0'), 'utf8'), 'contenu-lib')
+  assert.ok((await fs.stat(path.join(dir, 'pkg/sub'))).isDirectory())
+  // Lien vers un fichier puis lien vers le lien : lisible partout (lien symbolique sur Linux/macOS, copie de repli sur Windows)
+  for (const name of ['libreal.so.1', 'libreal.so', 'hard.so']) {
+    assert.equal(await fs.readFile(path.join(dir, 'pkg', name), 'utf8'), 'contenu-lib', name)
+  }
+  if (process.platform !== 'win32') assert.ok((await fs.lstat(path.join(dir, 'pkg/libreal.so.1'))).isSymbolicLink())
+  // Modèles whisper : tailles et noms cohérents
+  assert.equal(normalizeWhisperSize('base'), 'base')
+  assert.equal(normalizeWhisperSize('large'), 'small')
+  assert.equal(normalizeWhisperSize('inconnu'), 'base')
+  assert.equal(WHISPER_MODELS.base.file, 'ggml-base-q5_1.bin')
 })
 
 await fs.rm(tmp, { recursive: true, force: true }).catch(() => {})
