@@ -253,7 +253,9 @@ export class CallService extends EventEmitter {
   /** Prépare les outils vocaux en arrière-plan (au démarrage / à la connexion). */
   warmup() {
     if (this._prepared) return
-    this.prepare({ silent: true }).catch((err) => this.log?.warn?.({ err: err?.message }, 'Préparation des outils vocaux impossible'))
+    this.prepare({ silent: true })
+      .then(() => this.log?.info?.('📞 Voix et reconnaissance vocale prêtes (hors ligne).'))
+      .catch((err) => this.log?.warn?.({ err: err?.message }, 'Préparation des outils vocaux impossible'))
   }
 
   #activeCount() {

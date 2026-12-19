@@ -73,9 +73,18 @@ await test('Voix : préréglages, alias et modèles Piper', () => {
   assert.equal(voicePreset('inconnue').label, VOICE_PRESETS[DEFAULT_VOICE].label)
   assert.equal(voiceList().length, Object.keys(VOICE_PRESETS).length)
   // Les voix refaites (ré-entraînement) sont épinglées sur l'ancienne révision compatible avec le binaire Piper
-  assert.match(modelUrl('siwis'), /9f967d15e9ccdf43078586d1476ee70f314401bd\/.*\.onnx$/)
-  assert.match(modelUrl('upmc'), /9f967d15e9ccdf43078586d1476ee70f314401bd\/.*\.onnx$/)
-  assert.match(modelUrl('tom', '.onnx.json'), /\/main\/fr\/fr_FR\/tom\/medium\/fr_FR-tom-medium\.onnx\.json$/)
+  assert.equal(
+    modelUrl('siwis'),
+    'https://huggingface.co/rhasspy/piper-voices/resolve/9f967d15e9ccdf43078586d1476ee70f314401bd/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx',
+  )
+  assert.equal(
+    modelUrl('upmc', '.onnx.json'),
+    'https://huggingface.co/rhasspy/piper-voices/resolve/9f967d15e9ccdf43078586d1476ee70f314401bd/fr/fr_FR/upmc/medium/fr_FR-upmc-medium.onnx.json',
+  )
+  assert.equal(
+    modelUrl('tom', '.onnx.json'),
+    'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/tom/medium/fr_FR-tom-medium.onnx.json',
+  )
   assert.throws(() => modelUrl('absent'), /inconnu/)
 })
 

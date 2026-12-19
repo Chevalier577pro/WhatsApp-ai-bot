@@ -58,7 +58,7 @@ async function main() {
     wa.waitForSocketOpen()
       .then((sock) => calls.attach(sock))
       .then(() => {
-        logger.info('📞 Appels IA prêts (voix + reconnaissance vocale).')
+        logger.info('📞 Service d’appels IA branché (préparation des voix et de l’écoute en arrière-plan…)')
         calls.warmup() // télécharge Piper / whisper / voix en arrière-plan (1 seule fois)
       })
       .catch((err) => logger.warn({ err: err?.message }, 'Appels IA indisponibles'))

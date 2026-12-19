@@ -7,13 +7,14 @@ export const DEFAULT_VOICE = 'femme'
 
 // revision des voix Piper françaises d'origine (avant le ré-entraînement de novembre 2026,
 // incompatible avec le binaire Piper autonome)
-const OLD_REV = '9f967d15e9ccdf43078586d1476ee70f314401bd'
-const HF = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR'
+const REV = '9f967d15e9ccdf43078586d1476ee70f314401bd'
+// Sur Hugging Face, la révision se place juste après /resolve/ : /resolve/<révision>/fr/fr_FR/...
+const HF = 'https://huggingface.co/rhasspy/piper-voices/resolve'
 
 export const PIPER_MODELS = {
   siwis: {
     file: 'siwis/medium/fr_FR-siwis-medium',
-    revision: OLD_REV, // voix féminine naturelle (43 Mo environ)
+    revision: REV, // voix féminine naturelle (43 Mo environ)
     sampleRate: 22050,
   },
   tom: {
@@ -23,7 +24,7 @@ export const PIPER_MODELS = {
   },
   upmc: {
     file: 'upmc/medium/fr_FR-upmc-medium',
-    revision: OLD_REV, // 2 voix : jessica (0) et pierre (1)
+    revision: REV, // 2 voix : jessica (0) et pierre (1)
     sampleRate: 22050,
   },
   mls: {
@@ -36,8 +37,8 @@ export const PIPER_MODELS = {
 export function modelUrl(key, ext = '.onnx') {
   const m = PIPER_MODELS[key]
   if (!m) throw new Error(`Modèle de voix inconnu : ${key}`)
-  const rev = m.revision ? `${m.revision}/` : ''
-  return `${HF}/${rev}${m.file}${ext}`
+  const rev = m.revision || 'main' // pas de révision épinglée -> dernière version (main)
+  return `${HF}/${rev}/fr/fr_FR/${m.file}${ext}`
 }
 
 /**
