@@ -189,3 +189,103 @@ export function fallbackEffectName(preset) {
   }
   return ''
 }
+
+/**
+ * Cadenceur de l'audio sortant d'un appel.
+ * baileys-voip n'envoie des paquets RTP que lorsqu'on lui pousse des trames PCM de 60 ms : sans
+ * trames, l'autre côté croit à une coupure et se reconnecte / raccroche après quelques secondes.
+ * Ce cadenceur pousse donc une trame toutes les 60 ms en continu : la parole en attente (play)
+ * ou une trame de silence quand l'IA ne parle pas. Le silence est transmis par le moteur en
+ * confort (DTX), sans consommer de CPU de codec.
+ */
+export class PcmPacer {
+  /**
+   * push(frame: Int16Array de 960 échantillons)  (pousse une trame vers l'appel)
+   * frameMs / sampleRate : cadence et format (60 ms, 16 kHz par défaut)
+   */
+  constructor({ push, frameMs = 60, sampleRate = CALL_SAMPLE_RATE, onError } = {}) {
+    this.push = push
+    this.frameMs = frameMs
+    this.samples = Math.round((frameMs / 1000) * sampleRate)
+    this.frameBytes = this.samples * 2
+    this.onError = onError
+    this.pending = [] // blocs de parole à jouer : { pcm, offset, resolve }
+    this.timer = null
+    this.running = false
+    this.silence = new Int16Array(this.samples)
+  }
+
+  get playing() {
+    return this.pending.length > 0
+  }
+
+  /** Démarre la pousse continue (une trame toutes les 60 ms). */
+  start() {
+    if (this.running) return
+    this.running = true
+    this.nextAt = performance.now() + this.frameMs
+    this.#arm()
+  }
+
+  /** Arrête tout (appel terminé). */
+  stop() {
+    this.running = false
+    clearTimeout(this.timer)
+    this.timer = null
+    this.flush()
+  }
+
+  /**
+   * Ajoute un bloc PCM (s16le mono 16 kHz) à jouer. La promesse se résout quand le bloc a été
+   * entièrement poussé vers l'appel (ou coupé par flush()).
+   */
+  play(pcm) {
+    const buf = Buffer.isBuffer(pcm) ? pcm : Buffer.from(pcm || [])
+    if (!buf.length) return Promise.resolve()
+    this.start()
+    return new Promise((resolve) => {
+      this.pending.push({ pcm: buf, offset: 0, resolve })
+    })
+  }
+
+  /** Coupe la parole en cours et vide ce qui restait à dire. */
+  flush() {
+    const items = this.pending
+    this.pending = []
+    for (const item of items) item.resolve()
+  }
+
+  #arm() {
+    if (!this.running) return
+    this.timer = setTimeout(() => this.#tick(), this.frameMs)
+  }
+
+  #tick() {
+    if (!this.running) return
+    const frame = new Int16Array(this.samples)
+    const item = this.pending[0]
+    if (item) {
+      const left = item.pcm.length - item.offset
+      const take = Math.min(this.frameBytes, left)
+      const count = Math.min(this.samples, Math.floor(take / 2))
+      for (let i = 0; i < count; i++) frame[i] = item.pcm.readInt16LE(item.offset + i * 2)
+      item.offset += take
+      if (item.offset >= item.pcm.length) {
+        this.pending.shift()
+        item.resolve()
+      }
+    }
+    try {
+      this.push(frame)
+    } catch (err) {
+      this.onError?.(err)
+    }
+    // Rattrapage si le minuteur a pris du retard (évite de prendre du retard sur l'autre côté)
+    this.nextAt += this.frameMs
+    const now = performance.now()
+    if (this.nextAt < now - this.frameMs * 2) this.nextAt = now + this.frameMs
+    if (this.running) {
+      this.timer = setTimeout(() => this.#tick(), Math.max(0, this.nextAt - now))
+    }
+  }
+}

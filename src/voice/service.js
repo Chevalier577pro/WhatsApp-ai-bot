@@ -6,8 +6,8 @@
  * Tout fonctionne sans service payant : voix Piper + reconnaissance whisper.cpp hors ligne.
  */
 import { EventEmitter } from 'node:events'
-import { Readable } from 'node:stream'
 import { jidToNumber } from '../utils/phone.js'
+import { PcmPacer } from './audio.js'
 import { canonicalChat, chatIds, isGroupJid, isPnJid, normalizeJid } from '../bot/message.js'
 import { LocalTTS } from './tts.js'
 import { Transcriber } from './stt.js'
@@ -59,7 +59,13 @@ export function formatCallDuration(ms) {
   return m ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`
 }
 
-/** Adaptateur entre un appel baileys-voip et CallSession (audio entrant -> 'pcm', sortant -> player). */
+/**
+ * Adaptateur entre un appel baileys-voip et CallSession :
+ *  - audio entrant : le flux du receiver (tranches PCM de 20 ms) est réémis en 'pcm' ;
+ *  - audio sortant : un cadenceur pousse une trame de 60 ms toutes les 60 ms, parole ou silence.
+ *    baileys-voip n'envoie rien quand on ne lui pousse pas de trame : sans ce flux continu,
+ *    l'autre côté détecte une coupure, affiche « Reconnexion… » et raccroche au bout de quelques secondes.
+ */
 export class VoipMedia extends EventEmitter {
   constructor({ baileysVoip, call, log }) {
     super()
@@ -67,25 +73,28 @@ export class VoipMedia extends EventEmitter {
     this.call = call
     this.log = log
     this.closed = false
-    this.waiters = new Set()
-    this.player = baileysVoip.createAudioPlayer()
-    this.player.on('stateChange', (from, to) => {
-      if (to.status === baileysVoip.AudioPlayerStatus.Idle && from.status !== baileysVoip.AudioPlayerStatus.Idle) {
-        for (const w of [...this.waiters]) w()
-      }
+    this.pacer = new PcmPacer({
+      push: (frame) => {
+        if (this.closed) return
+        const wasm = call.wasm
+        if (!wasm || typeof wasm.pushPcm !== 'function') return
+        // On ne pousse qu'une fois le média établi (sinon les trames s'accumulent dans une file limitée à 16)
+        if (typeof wasm.mediaConnected === 'function' && !wasm.mediaConnected()) return
+        wasm.pushPcm(frame)
+      },
+      onError: (err) => this.log?.warn?.({ err: err?.message }, 'Envoi audio impossible'),
     })
+    this.pacer.start()
     // Tout l'audio de l'appel (s16le mono 16 kHz), sans fin automatique sur silence : c'est CallSession qui découpe.
     this.tx = call.receiver.subscribe(undefined, { end: { behavior: 'manual' } })
     this.tx.on('data', (chunk) => {
       if (!this.closed) this.emit('pcm', Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
     })
     this.tx.on('error', () => {})
-    this.sub = null
-    try {
-      this.sub = call.subscribe(this.player)
-    } catch (err) {
-      this.log?.warn?.({ err: err?.message }, 'Abonnement au lecteur audio impossible')
-    }
+    call.on('debug', (event) => {
+      // Journalisé seulement en niveau debug (LOG_LEVEL=debug) : utile pour diagnostiquer un appel
+      this.log?.debug?.({ event }, 'Appel : événement moteur')
+    })
     call.on('error', (err) => {
       this.log?.warn?.({ err: err?.message }, 'Erreur média pendant l’appel')
       this.emit('end', 'media')
@@ -95,40 +104,15 @@ export class VoipMedia extends EventEmitter {
     })
   }
 
-  /** Joue un bloc PCM s16le mono 16 kHz ; la promesse se résout quand c'est fini (ou coupé). */
+  /** Joue un bloc PCM s16le mono 16 kHz ; la promesse se résout quand il est fini (ou coupé). */
   play(pcm) {
     if (this.closed || !pcm?.length) return Promise.resolve()
-    const { createAudioResource, StreamType } = this.voip
-    const ms = (pcm.length / 2 / 16000) * 1000
-    return new Promise((resolve) => {
-      let settled = false
-      let guard = null
-      const done = () => {
-        if (settled) return
-        settled = true
-        this.waiters.delete(done)
-        clearTimeout(guard)
-        resolve()
-      }
-      this.waiters.add(done)
-      guard = setTimeout(done, ms + 15_000) // garde-fou : l'événement Idle ne doit jamais rester bloqué
-      guard.unref?.()
-      try {
-        const resource = createAudioResource(Readable.from([pcm]), { inputType: StreamType.Raw })
-        this.player.play(resource)
-      } catch (err) {
-        this.log?.warn?.({ err: err?.message }, 'Lecture audio impossible')
-        done()
-      }
-    })
+    return this.pacer.play(pcm)
   }
 
-  /** Coupe la phrase en cours (barge-in). */
+  /** Coupe la phrase en cours (barge-in). Le silence continue d'être envoyé pour garder l'appel vivant. */
   stopPlayback() {
-    try {
-      this.player.stop()
-    } catch {}
-    for (const w of [...this.waiters]) w()
+    this.pacer.flush()
   }
 
   /** Raccroche et libère les ressources. */
@@ -136,13 +120,8 @@ export class VoipMedia extends EventEmitter {
     if (this.closed) return
     this.closed = true
     try {
-      this.sub?.unsubscribe?.()
+      this.pacer.stop()
     } catch {}
-    try {
-      this.player.stop()
-    } catch {}
-    for (const w of [...this.waiters]) w()
-    this.waiters.clear()
     try {
       this.tx.destroy()
     } catch {}

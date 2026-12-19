@@ -54,6 +54,7 @@ export class CallSession extends EventEmitter {
     this.captureVoicedMs = 0
     this.captureSilenceMs = 0
     this.captureSpeech = false
+    this.pcmCarry = null // morceaux de 20 ms en attente d'une trame complète de 60 ms
 
     this.speech = new SpeechQueue({
       synth: (text) => this.tts.synthesize(text, this.voice),
@@ -106,13 +107,21 @@ export class CallSession extends EventEmitter {
 
   // ---------- VAD / réception audio ----------
 
+  /**
+   * L'audio entrant du moteur arrive en tranches de 20 ms (640 octets), pas en trames de 60 ms :
+   * on recolle les morceaux dans un tampon et on ne traite que des trames complètes de 60 ms.
+   * (Avant, chaque tranche de 20 ms était jetée et l'IA n'entendait jamais l'interlocuteur.)
+   */
   #onPcm(chunk) {
     if (this.ended || !chunk?.length) return
-    for (let off = 0; off < chunk.length; off += FRAME_BYTES) {
-      const frame = chunk.subarray(off, Math.min(chunk.length, off + FRAME_BYTES))
-      if (frame.length < FRAME_BYTES / 2) break
-      this.#onFrame(frame)
+    this.pcmCarry = this.pcmCarry?.length ? Buffer.concat([this.pcmCarry, chunk]) : Buffer.from(chunk)
+    let off = 0
+    while (this.pcmCarry.length - off >= FRAME_BYTES) {
+      this.#onFrame(this.pcmCarry.subarray(off, off + FRAME_BYTES))
+      off += FRAME_BYTES
     }
+    if (this.ended) return
+    this.pcmCarry = off < this.pcmCarry.length ? this.pcmCarry.subarray(off) : null
   }
 
   #resetCapture() {
@@ -286,6 +295,7 @@ export class CallSession extends EventEmitter {
     this.generation++
     this.speech.interrupt()
     this.#resetCapture()
+    this.pcmCarry = null
     try {
       this.media.close()
     } catch {}

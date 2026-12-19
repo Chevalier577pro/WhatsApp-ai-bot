@@ -16,6 +16,7 @@ import {
   hasSpeech,
   parseWav,
   pcmDurationMs,
+  PcmPacer,
   resamplePcm16,
   rms,
   silencePcm,
@@ -26,7 +27,7 @@ import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
-import { formatCallDuration, parseCallNumber } from '../src/voice/service.js'
+import { formatCallDuration, parseCallNumber, VoipMedia } from '../src/voice/service.js'
 import { extractTarGz, WHISPER_MODELS, normalizeWhisperSize } from '../src/voice/tools.js'
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => silent }
@@ -277,6 +278,130 @@ await test('File de parole : joue dans l’ordre et se coupe à l’interruption
   await sleep(10)
 })
 
+await test('File de parole : synthétise la phrase suivante pendant la lecture', async () => {
+  const synthOrder = []
+  const played = []
+  let release = null
+  const queue = new SpeechQueue({
+    synth: async (text) => {
+      synthOrder.push(text)
+      return Buffer.from(text)
+    },
+    play: async (pcm) => {
+      played.push(pcm.toString())
+      if (pcm.toString() === 'Un.') {
+        await new Promise((r) => {
+          release = r
+        })
+      }
+    },
+    log: silent,
+  })
+  const idle = new Promise((r) => queue.once('idle', r))
+  queue.say('Un.')
+  queue.say('Deux.')
+  await sleep(40)
+  assert.deepEqual(played, ['Un.'])
+  assert.deepEqual(synthOrder, ['Un.', 'Deux.'], 'la suite est déjà prête pendant la lecture')
+  release()
+  await idle
+  assert.deepEqual(played, ['Un.', 'Deux.'])
+})
+
+await test('Audio sortant : trames de 60 ms poussées en continu (silence et parole)', async () => {
+  const frames = []
+  const pacer = new PcmPacer({ push: (f) => frames.push(Int16Array.from(f)) })
+  pacer.start()
+  await sleep(170)
+  assert.ok(frames.length >= 2, `au moins 2 trames poussées (${frames.length})`)
+  assert.ok(frames.every((f) => f.length === 960 && f.every((v) => v === 0)), 'silence tant que l’IA ne parle pas')
+
+  // Deux trames pleines de parole (1920 échantillons = 3840 octets)
+  const speech = Buffer.alloc(1920 * 2)
+  for (let i = 0; i < 1920; i++) speech.writeInt16LE((i % 1000) + 1, i * 2)
+  let resolved = false
+  const playback = pacer.play(speech).then(() => {
+    resolved = true
+  })
+  await sleep(170)
+  await playback
+  assert.equal(resolved, true, 'play se termine une fois la parole poussée')
+  const spoken = frames.filter((f) => f.some((v) => v !== 0))
+  assert.equal(spoken.length, 2, 'deux trames de parole')
+  for (let k = 0; k < 2; k++) {
+    for (let i = 0; i < 960; i++) assert.equal(spoken[k][i], ((k * 960 + i) % 1000) + 1)
+  }
+
+  // Le silence reprend après la phrase
+  const afterSpeech = frames.length
+  await sleep(130)
+  const tail = frames.slice(afterSpeech)
+  assert.ok(tail.length >= 1 && tail.every((f) => f.every((v) => v === 0)), 'silence après la phrase')
+
+  // Interruption (barge-in) : la lecture en cours s'arrête et se résout
+  const long = Buffer.alloc(1920 * 2 * 10, 0x22)
+  const cut = pacer.play(long)
+  await sleep(80)
+  pacer.flush()
+  await cut
+  const afterFlush = frames.length
+  assert.ok(frames.slice(0, afterFlush).some((f) => f.some((v) => v === 0x2222)), 'la parole avait commencé')
+  await sleep(130)
+  assert.ok(frames.slice(afterFlush).every((f) => f.every((v) => v === 0)), 'silence après interruption')
+
+  pacer.stop()
+  const stopped = frames.length
+  await sleep(130)
+  assert.equal(frames.length, stopped, 'plus aucune trame après stop')
+})
+
+await test('Media VoIP : silence continu vers l’appel, parole, audio entrant et fermeture', async () => {
+  const pushed = []
+  let connected = false
+  let hangup = 0
+  const tx = new EventEmitter()
+  tx.destroy = () => {}
+  const fakeCall = new EventEmitter()
+  fakeCall.wasm = {
+    mediaConnected: () => connected,
+    pushPcm: (frame) => {
+      pushed.push(Int16Array.from(frame))
+      return true
+    },
+  }
+  fakeCall.receiver = { subscribe: () => tx }
+  fakeCall.hangup = async () => {
+    hangup++
+  }
+  const media = new VoipMedia({ baileysVoip: { CallStatus: { Ended: 'ended' } }, call: fakeCall, log: silent })
+
+  // Média pas encore établi : on ne remplit pas la file du moteur (16 trames max)
+  await sleep(140)
+  assert.equal(pushed.length, 0)
+  connected = true
+  await sleep(190)
+  assert.ok(pushed.length >= 2, 'des trames sont poussées dès que le média est établi')
+  assert.ok(pushed.every((f) => f.length === 960 && f.every((v) => v === 0)), 'silence continu')
+
+  const speech = Buffer.alloc(1920 * 2)
+  for (let i = 0; i < 1920; i++) speech.writeInt16LE(1234, i * 2)
+  await media.play(speech)
+  assert.ok(pushed.some((f) => f.every((v) => v === 1234)), 'la voix est poussée vers l’appel')
+
+  // Audio entrant du receiver relayé tel quel (tranches de 20 ms)
+  const heard = []
+  media.on('pcm', (c) => heard.push(c))
+  tx.emit('data', Buffer.alloc(640, 7))
+  assert.equal(heard.length, 1)
+  assert.equal(heard[0].length, 640)
+
+  media.close()
+  assert.equal(hangup, 1)
+  const count = pushed.length
+  await sleep(140)
+  assert.equal(pushed.length, count, 'plus de trames après fermeture')
+})
+
 class FakeMedia extends EventEmitter {
   constructor() {
     super()
@@ -390,6 +515,38 @@ await test('Session d’appel : barge-in coupe l’IA quand l’interlocuteur re
   assert.ok(media.stopped >= 1, 'lecture coupée')
   assert.equal(session.speech.queue.length, 0)
   releasePlay()
+  session.stop('local')
+  await sleep(10)
+})
+
+await test('Session d’appel : l’audio entrant en tranches de 20 ms est bien entendu', async () => {
+  const media = new FakeMedia()
+  const heard = []
+  const tts = { synthesize: async () => Buffer.alloc(1600) }
+  const transcriber = { transcribe: async () => 'bonjour' }
+  const dialog = {
+    greet: async () => '',
+    respond: async (text, { onSentence } = {}) => {
+      heard.push(text)
+      onSentence?.('Oui.')
+      return 'Oui.'
+    },
+  }
+  const session = new CallSession({
+    media,
+    dialog,
+    tts,
+    transcriber,
+    log: silent,
+    config: { greeting: false, silenceMs: 120, threshold: 0.02, bargeIn: false },
+  })
+  await session.start()
+  // Le moteur baileys-voip livre des tranches de 20 ms (640 octets), pas des trames de 60 ms
+  const pcm = Buffer.concat([toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), silentFrames(6)])
+  for (let off = 0; off < pcm.length; off += 640) media.emit('pcm', pcm.subarray(off, off + 640))
+  await sleep(120)
+  assert.deepEqual(heard, ['bonjour'], 'la phrase est transcrite et l’IA répond')
+  assert.equal(media.played.length, 1)
   session.stop('local')
   await sleep(10)
 })
