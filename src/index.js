@@ -11,6 +11,7 @@ import { Bot } from './bot/handler.js'
 import { createHealthServer } from './health.js'
 import { MediaService } from './media/youtube.js'
 import { startHeartbeat } from './heartbeat.js'
+import { CallService } from './voice/service.js'
 
 async function main() {
   logger.info('🚀 Démarrage du bot WhatsApp IA…')
@@ -45,9 +46,26 @@ async function main() {
   const ai = new AIEngine({ client, settings, timeZone: config.timeZone, generator })
   const media = new MediaService({ options: config.media, log: logger, kv })
   const bot = new Bot({ wa, kv, settings, ai, config, log: logger, media })
+  // Appels vocaux IA (vrais appels WhatsApp via baileys-voip, voix Piper + écoute whisper.cpp hors ligne)
+  const calls = new CallService({ wa, settings, config, client, log: logger, bot })
+  bot.calls = calls
   bot.attach()
   // .song / .video : prépare yt-dlp et ffmpeg en arrière-plan (téléchargés au besoin)
   media.warmup().catch((err) => logger.warn({ err: err?.message }, 'Préparation de .song/.video impossible'))
+
+  // Chaque nouveau socket Baileys (connexion, reconnexion après le relais GitHub Actions…) reçoit son gestionnaire d'appels
+  wa.on('open', () => {
+    wa.waitForSocketOpen()
+      .then((sock) => calls.attach(sock))
+      .then(() => {
+        logger.info('📞 Appels IA prêts (voix + reconnaissance vocale).')
+        calls.warmup() // télécharge Piper / whisper / voix en arrière-plan (1 seule fois)
+      })
+      .catch((err) => logger.warn({ err: err?.message }, 'Appels IA indisponibles'))
+  })
+  wa.on('close', () => {
+    calls.detach().catch((err) => logger.warn({ err: err?.message }, 'Arrêt des appels IA'))
+  })
 
   const server = createHealthServer({ wa, pairingSiteUrl: config.pairingSiteUrl })
   server.listen(config.port, '0.0.0.0', () => logger.info(`🩺 Sonde de vie sur le port ${config.port} (/health)`))
@@ -67,6 +85,9 @@ async function main() {
     stopping = true
     logger.info({ signal }, 'Arrêt en cours…')
     setTimeout(() => process.exit(0), 8000).unref()
+    try {
+      await calls.detach()
+    } catch {}
     try {
       wa.stop()
     } catch {}

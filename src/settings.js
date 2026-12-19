@@ -1,4 +1,5 @@
 import { config } from './config.js'
+import { DEFAULT_VOICE } from './voice/voices.js'
 
 const DEFAULTS_VERSION = 3
 // Anciennes valeurs par défaut : mises à jour une seule fois, sans toucher aux choix explicites.
@@ -37,6 +38,10 @@ export const DEFAULT_SETTINGS = () => ({
   publicAi: false, // un contact peut écrire .ai pour activer l'IA quelques minutes (max 1 h) dans sa discussion
   publicAiMax: 60, // durée maximale de cette activation, en minutes (jamais plus de 60)
   publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion
+  voice: DEFAULT_VOICE, // voix de l'IA au téléphone (femme, homme, alien, robot…)
+  callLanguage: config.voice?.language || 'auto', // langue parlée pendant les appels
+  callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
+  callBargeIn: true, // on peut couper la parole à l'IA pendant qu'elle parle
 })
 
 export const PUBLIC_AI_HARD_MAX = 60
@@ -51,6 +56,7 @@ export class Settings {
     this.aiChats = new Set(kv.get('aiChats') || [])
     this.meaiChats = new Set(kv.get('meaiChats') || [])
     this.aaiChats = new Set(kv.get('aaiChats') || []) // .aai : l'IA te répond aussi à toi
+    this.aiCallChats = new Set(kv.get('aiCallChats') || []) // .autoaicall : l'IA répond aux appels entrants
   }
 
   get(key) {
@@ -99,11 +105,12 @@ export class Settings {
   #set(mode) {
     if (mode === 'meai') return this.meaiChats
     if (mode === 'aai') return this.aaiChats
+    if (mode === 'aicall') return this.aiCallChats
     return this.aiChats
   }
 
   #persist(mode) {
-    const key = mode === 'meai' ? 'meaiChats' : mode === 'aai' ? 'aaiChats' : 'aiChats'
+    const key = mode === 'meai' ? 'meaiChats' : mode === 'aai' ? 'aaiChats' : mode === 'aicall' ? 'aiCallChats' : 'aiChats'
     this.kv.set(key, [...this.#set(mode)])
   }
 
@@ -175,7 +182,12 @@ export class Settings {
     this.#persist(mode)
   }
 
+  /** L'IA répond-elle automatiquement aux appels entrants de cette discussion ? */
+  isCallEnabled(ids) {
+    return ids.some((id) => id && this.aiCallChats.has(id))
+  }
+
   activeChats() {
-    return { ai: [...this.aiChats], meai: [...this.meaiChats], aai: [...this.aaiChats] }
+    return { ai: [...this.aiChats], meai: [...this.meaiChats], aai: [...this.aaiChats], aicall: [...this.aiCallChats] }
   }
 }

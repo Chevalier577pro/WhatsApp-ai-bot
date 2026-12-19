@@ -52,13 +52,14 @@ function timestampMs(t) {
  * Logique du bot : lit les messages, gère les commandes (toi uniquement) et les réponses de l'IA.
  */
 export class Bot {
-  constructor({ wa, kv, settings, ai, config, log, media }) {
+  constructor({ wa, kv, settings, ai, config, log, media, calls = null }) {
     this.wa = wa
     this.kv = kv
     this.settings = settings
     this.ai = ai
     this.config = config
     this.log = log
+    this.calls = calls // service d'appels vocaux IA (branché par index.js)
     this.prefix = config.prefix || '.'
     this.memory = new Memory(kv, () => settings.get('memory'))
     this.timers = new Map() // discussion -> minuteur avant réponse
@@ -168,9 +169,9 @@ export class Bot {
   }
 
   activeList() {
-    const { ai, meai, aai } = this.settings.activeChats()
+    const { ai, meai, aai, aicall } = this.settings.activeChats()
     const dedupe = (ids) => [...new Set(ids.map((id) => this.resolveAlias(id)))]
-    return { ai: dedupe(ai), meai: dedupe(meai), aai: dedupe(aai) }
+    return { ai: dedupe(ai), meai: dedupe(meai), aai: dedupe(aai), aicall: dedupe(aicall) }
   }
 
   /** L'IA peut-elle répondre ? .aai (te répondre aussi à toi) exige .ai ou .meai actif dans la discussion. */

@@ -15,6 +15,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🤖 **`.ai`** : un assistant IA répond aux messages de la discussion où tu l'actives.
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
+- 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit et illimité** (voix Piper + écoute whisper.cpp hors ligne).
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
 - 🛰️ **IA spécialisées (nouveau)** : l'IA par défaut comprend ta demande, puis choisit qui répond.
   - Question normale → elle répond elle-même, comme d'habitude.
@@ -30,7 +31,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🌐 **`.ai` par tes contacts** (option `.publicai on`) : dans une discussion où l'IA est coupée, la personne écrit `.ai` et choisit la durée (jusqu'à 1 h).
 - ♾️ **Consignes perso sans limite de caractères** (`.prompt`, `.perso`) : `.prompt +texte` ajoute à la suite, ou envoie un fichier `.txt` avec la légende `.prompt`.
 - ♾️ **Longueur illimitée par défaut** (`.tokens <n>` pour limiter) ; les longues réponses arrivent en plusieurs messages.
-- 📋 **Menu numéroté** (`.menu`, options 1 à 24 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
+- 📋 **Menu numéroté** (`.menu`, options 1 à 26 et 0, par thèmes) : affiche tes réglages actuels et reste ouvert pour enchaîner les numéros.
 - 📖 **`.help`** : toutes les commandes par thème ; **`.help <commande>`** donne le détail, des exemples et les autres noms (ex. `.help tokens`).
 - 🎵 **`.song`** et 🎬 **`.video`** : un titre (ou un lien) → miniature → réponds **1** (fichier MP3 / MP4), **2** (audio / vidéo WhatsApp) ou **3** (**les deux en même temps**). Accessibles **à tout le monde**, pas seulement à toi.
 - 🧠 **Choix du modèle** parmi tous les modèles NVIDIA (liste paginée, recherche, test automatique).
@@ -151,7 +152,10 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 | `.ai` · `.ai off` | Active · coupe l'assistant IA dans la discussion |
 | `.meai` · `.meai off` | L'IA répond à ta place, dans ton style |
 | `.aai` · `.aai off` | L'IA te répond aussi à toi dans la discussion (`.ai` ou `.meai` doit être actif) |
-| `.stop` · `.stopall` | Coupe l'IA ici · partout |
+| `.autoaicall` · `.autoaicall off` | L'IA décroche et répond aux appels WhatsApp entrants de ce contact |
+| `.aicall` · `.aicall +33…` · `.aicall stop` | Appelle ce contact · un numéro ou un contact connu · raccroche l'appel IA en cours (`statut` pour voir) |
+| `.voix` · `.voix <n° ou nom>` | Choisit la voix de l'IA au téléphone (femme, homme, alien, robot…) |
+| `.stop` · `.stopall` | Coupe l'IA ici · partout (raccroche aussi les appels IA) |
 | `.actifs` | Discussions où l'IA est active |
 | `.ask <question>` | L'IA répond directement dans la discussion |
 | `.test [question]` | Teste l'IA (réponse en privé) |
@@ -192,6 +196,29 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 - **`.aai`** : en plus, l'IA **te répond à toi**. Exemple : tu envoies « salut » à un pote, l'IA te répond dans la même discussion (en citant ton message). ��a marche aussi en groupe. Il faut que `.ai` ou `.meai` soit déjà actif ; `.stop` coupe tout.
 
 💡 Pour des réponses `.meai` crédibles, décris-toi avec `.prompt` : âge, ville, études ou métier, centres d'intérêt, façon d'écrire (emojis, abréviations…).
+
+### 📞 Appels vocaux IA : `.aicall`, `.autoaicall` et `.voix`
+
+Le bot passe et répond à de **vrais appels vocaux WhatsApp** (pas de lien, pas de serveur payant) : l'IA écoute, comprend la conversation, répond avec une voix française naturelle et se tait si on lui coupe la parole.
+
+| Commande | Où | Effet |
+|---|---|---|
+| `.aicall` | Discussion avec un contact | Appelle ce contact : dès qu'il décroche, l'IA lui parle |
+| `.aicall +33612345678` | Partout (« Moi », groupe…) | Appelle ce numéro (formats acceptés : `+33 6 12 34 56 78`, `0033…`, `06 12 34 56 78` → indicatif `DEFAULT_COUNTRY_CODE`). Un **nom de contact connu** du bot marche aussi |
+| `.aicall statut` · `.aicall stop` | Partout | Voir les appels IA en cours · raccrocher (dans une discussion, `.aicall stop` raccroche l'appel avec ce contact) |
+| `.autoaicall` · `.autoaicall on/off` | Discussion **privée** avec un contact | Quand ce contact appelle, le bot décroche tout seul et l'IA répond. `.stop` ici coupe aussi |
+| `.voix` · `.voix 2` · `.voix alien` | Partout | Liste des voix et choix de la voix de l'IA au téléphone (aussi dans `.menu` → 📞 Appels vocaux IA) |
+
+**Comment ça marche ?**
+- **Voix** (`.voix`) : `Femme` (défaut), `Homme`, `Femme 2 (douce)`, `Homme 2 (grave)`, `Alien`, `Robot`, `Chipmunk` (voix aiguë) et `Démon` — toutes en français, synthèse **Piper** 100 % locale et gratuite. Les voix à effet (alien, robot…) passent par ffmpeg avec un repli JavaScript si ffmpeg n'est pas installé.
+- **Écoute** : reconnaissance vocale **whisper.cpp** locale par défaut (`VOICE_STT=local`) → gratuite, illimitée, sans clé API. `VOICE_STT=api` tente le modèle audio NVIDIA (si ta clé y a accès) et retombe tout seul sur le local en cas d'erreur ; `VOICE_STT=auto` essaie l'API puis le local.
+- **Réponse rapide** : l'IA répond en flux et parle **phrase par phrase** dès qu'une phrase est prête (comme ChatGPT vocal) ; l'interlocuteur peut l'interrompre en parlant (**barge-in**, `.stop` ou `CALL_MAX_MINUTES` pour couper).
+- **Conversation** : l'IA se souvient de tout l'échange pendant l'appel, dit bonjour en décrochant, et raccroche après 2 min de silence. Un **résumé de l'appel** t'est envoyé dans ta discussion « Moi ».
+- **Appels entrants** : `.autoaicall` ne marche que dans une discussion privée (pas dans « Moi » ni dans un groupe) ; les appels de groupe ne sont jamais pris par l'IA. ⚠️ Quand l'IA décroche à ta place, **ton téléphone ne sonne plus** pour cet appel (c'est le bot qui est en ligne). Le bot doit rester connecté pendant l'appel.
+- **Appels sortants** : la personne appelée doit décrocher sur son téléphone (sonnerie max `CALL_RING_TIMEOUT`, 45 s par défaut) ; le premier message te dit si elle a décroché, raccroché ou si elle n'a pas répondu. L'IA ne peut pas appeler « Moi » ni un groupe.
+- **Gratuit à 100 %** : dès que le bot se connecte (en arrière-plan), il télécharge tout seul dans `bin/voice/` Piper, whisper.cpp et les modèles français (~60 Mo par voix, ~60 Mo pour l'écoute `base`) — **1 à 2 min une seule fois** (ensuite c'est réutilisé ; si tu changes de voix, seule la nouvelle voix se télécharge au premier appel avec elle). Ensuite tout tourne en local, sans limite de durée ni de nombre d'appels.
+- ⚠️ **Sur GitHub Actions**, le disque est effacé à chaque run (~6 h) : ces téléchargements (~250 Mo) se refont en arrière-plan au démarrage de chaque run. Le service d'appels se rebranche tout seul après chaque relais ; un appel en cours est coupé au relais (~30 s de coupure toutes les ~6 h).
+- Prérequis : **Node.js 20+** (déjà demandé), Linux x64 ou Windows (`node-datachannel` est natif ; GitHub Actions `ubuntu-latest` convient). Un seul bot/appel par contact à la fois, 3 appels simultanés au maximum.
 
 ### 📎 Fichiers et images lus par l'IA
 
@@ -363,8 +390,13 @@ Bot   : 🎬 [vidéo]                                          ← envoyée par 
 | `VIDEO_MAX_HEIGHT` | Hauteur max des vidéos | `480` |
 | `MEDIA_MAX_MB` | Taille max d'un fichier envoyé | `100` |
 | `YTDLP_PATH` · `FFMPEG_PATH` · `YTDLP_ARGS` | Avancé : chemins perso, options yt-dlp en plus | — |
+| `VOICE_STT` | Écoute des appels : `local` (whisper.cpp hors ligne) · `api` (modèle audio NVIDIA, repli local si erreur) · `auto` | `local` |
+| `VOICE_WHISPER_MODEL` | Modèle whisper.cpp : `tiny` (rapide) · `base` · `small` (plus précis, plus lent) | `base` |
+| `VOICE_LANGUAGE` | Langue parlée aux appels : `auto` (détection) ou `fr`, `en`, `es`… | `auto` |
+| `VOICE_STT_MODEL` | Modèle NVIDIA utilisé avec `VOICE_STT=api/auto` | `NVIDIA_VISION_MODEL` |
+| `CALL_RING_TIMEOUT` · `CALL_MAX_MINUTES` | Durée max de sonnerie d'un appel sortant (s) · durée max d'un appel IA (min) | `45` · `20` |
 
-Les réglages modifiés depuis WhatsApp (`.nom`, `.model`, `.temp`…) sont enregistrés et passent avant les variables d'environnement.
+Les réglages modifiés depuis WhatsApp (`.nom`, `.model`, `.temp`, `.voix`…) sont enregistrés et passent avant les variables d'environnement.
 
 ## 💻 Lancer sur ton ordinateur
 
@@ -400,6 +432,11 @@ Si le bot semble arrêté : onglet **Actions** → vérifie qu'un run « Héberg
 | `.song`/`.video` : « Aucun format » ou erreur 403 | yt-dlp se met à jour tout seul chaque jour ; relance le workflow (annule le run puis *Run workflow*) pour forcer la dernière version. |
 | `.song`/`.video` : le choix « 3 » n'envoie qu'un seul fichier | Une des deux versions a échoué (taille, durée, ffmpeg absent) : le bot l'indique dans le message de suivi. Au-delà de 64 Mo, l'audio / la vidéo WhatsApp part en fichier. |
 | Fichier trop lourd ou trop long | Augmente `MEDIA_MAX_MB`, `SONG_MAX_MINUTES` ou `VIDEO_MAX_MINUTES`. |
+| `.aicall` dit « pas disponibles » | Attends quelques secondes après la connexion (le service d'appels se branche à l'ouverture du socket), vérifie que le bot est connecté, puis relance. Le premier appel télécharge Piper / whisper / la voix (1-2 min) : le message d'attente reste affiché. |
+| Le téléphone ne sonne plus pour un contact | `.autoaicall` est activé dans sa discussion : l'IA décroche à ta place. Tape `.autoaicall off` pour que ton téléphone sonne de nouveau. |
+| L'appel IA ne répond rien / l'IA n'entend pas | Vérifie `NVIDIA_API_KEY` (l'IA ne peut pas répondre sans) et que le micro de ton correspondant n'est pas coupé. En cas de bruit, essaie `VOICE_WHISPER_MODEL=small` (plus précis, plus lent). |
+| Voix bizarre / pas d'effet | Les effets (alien, robot…) utilisent ffmpeg s'il est installé (`FFMPEG_PATH`), sinon un repli JavaScript automatique. Les téléchargements de voix se font au premier appel : voir les logs (`bin/voice/`). |
+| Appel coupé au bout de ~6 h | Sur GitHub Actions, le relais coupe brièvement le bot (~30 s) : évite les appels très longs à l'approche de la fin du run (ou héberge-le sur ton PC / un serveur pour des appels sans coupure). |
 
 ## 📁 Structure du projet
 
@@ -414,11 +451,13 @@ src/
 ├── ai/            client NVIDIA (réponses en flux), Cosmos (génération), IA spécialisées, prompts
 ├── storage/       stockage fichier ou MongoDB
 ├── media/         .song / .video : recherche YouTube, yt-dlp, ffmpeg
+├── voice/         appels vocaux IA : baileys-voip, Piper (voix), whisper.cpp (écoute), dialogue, VAD / barge-in
 └── utils/         petits outils (numéros, cache)
 scripts/           téléchargement de yt-dlp (npm install) et hôte GitHub Actions
 .github/workflows/ workflow « Bot WhatsApp (24h/24) »
 test/smoke.js      tests hors ligne (npm test)
 test/features.js   tests des nouveautés (IA, programmation…)
+test/voice.js      tests hors ligne des appels vocaux IA (voix, audio, dialogue, VAD, commandes)
 test/ytauth.js     tests des cookies YouTube
 test/multimodal.js tests des IA spécialisées (compréhension, génération) et du raisonnement en direct
 test/media-e2e.js  test complet .song/.video (choix 1, 2 et 3) avec les vrais outils : node test/media-e2e.js

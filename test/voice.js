@@ -1,0 +1,604 @@
+// Tests hors ligne des appels vocaux IA : voix, audio, file de parole, conversation, VAD et commandes.
+import assert from 'node:assert/strict'
+import os from 'node:os'
+import path from 'node:path'
+import fs from 'node:fs/promises'
+import { EventEmitter } from 'node:events'
+
+import { KVStore } from '../src/storage/kv.js'
+import { Settings } from '../src/settings.js'
+import { Bot } from '../src/bot/handler.js'
+import { DEFAULT_VOICE, PIPER_MODELS, VOICE_PRESETS, modelUrl, normalizeVoice, voiceKey, voiceList, voicePreset } from '../src/voice/voices.js'
+import {
+  applyFallbackEffect,
+  fallbackEffectName,
+  hasSpeech,
+  parseWav,
+  pcmDurationMs,
+  resamplePcm16,
+  rms,
+  silencePcm,
+  wavFromPcm,
+  wavToPcm16k,
+} from '../src/voice/audio.js'
+import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
+import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
+import { SpeechQueue } from '../src/voice/speech.js'
+import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
+import { formatCallDuration, parseCallNumber } from '../src/voice/service.js'
+
+const silent = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => silent }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'wabot-voice-'))
+const newKv = (name) => KVStore.create({ dataDir: path.join(tmp, name), log: silent })
+const results = []
+
+async function test(name, fn) {
+  try {
+    await fn()
+    results.push(true)
+    console.log(`✅ ${name}`)
+  } catch (err) {
+    results.push(false)
+    console.error(`❌ ${name}\n   ${err?.stack || err}`)
+  }
+}
+
+// Trame PCM de 60 ms à amplitude constante (au-dessus du seuil de voix).
+const toneFrame = (amp = 0.4) => {
+  const b = Buffer.alloc(FRAME_BYTES)
+  for (let i = 0; i < FRAME_BYTES / 2; i++) b.writeInt16LE(Math.round(amp * 32767), i * 2)
+  return b
+}
+const silentFrames = (n) => Buffer.concat(Array.from({ length: n }, () => Buffer.alloc(FRAME_BYTES)))
+
+// ---------- voix ----------
+
+await test('Voix : préréglages, alias et modèles Piper', () => {
+  assert.ok(VOICE_PRESETS[DEFAULT_VOICE], 'voix par défaut existante')
+  for (const key of ['femme', 'homme', 'alien', 'robot', 'chipmunk', 'demon']) assert.ok(VOICE_PRESETS[key], key)
+  for (const v of Object.values(VOICE_PRESETS)) assert.ok(PIPER_MODELS[v.model], `modèle Piper ${v.model}`)
+  // Chaque modèle Piper a son propre taux d'échantillonnage (tom est en 44,1 kHz : ne pas le rééchantillonner en 22,05 kHz)
+  assert.equal(PIPER_MODELS.tom.sampleRate, 44100)
+  for (const v of Object.values(VOICE_PRESETS)) assert.ok(PIPER_MODELS[v.model].sampleRate >= 16000, `taux du modèle ${v.model}`)
+  assert.equal(normalizeVoice('Femme'), 'femme')
+  assert.equal(normalizeVoice('un robot'), null)
+  assert.equal(normalizeVoice('robot'), 'robot')
+  assert.equal(normalizeVoice('woman'), 'femme')
+  assert.equal(normalizeVoice('la voix alien'), 'alien')
+  assert.equal(normalizeVoice('écureuil'), 'chipmunk')
+  assert.equal(normalizeVoice('inconnue'), null)
+  assert.equal(voiceKey('inconnue'), DEFAULT_VOICE)
+  assert.equal(voicePreset('demon').label, VOICE_PRESETS.demon.label)
+  assert.equal(voicePreset('inconnue').label, VOICE_PRESETS[DEFAULT_VOICE].label)
+  assert.equal(voiceList().length, Object.keys(VOICE_PRESETS).length)
+  // Les voix refaites (ré-entraînement) sont épinglées sur l'ancienne révision compatible avec le binaire Piper
+  assert.match(modelUrl('siwis'), /9f967d15e9ccdf43078586d1476ee70f314401bd\/.*\.onnx$/)
+  assert.match(modelUrl('upmc'), /9f967d15e9ccdf43078586d1476ee70f314401bd\/.*\.onnx$/)
+  assert.match(modelUrl('tom', '.onnx.json'), /\/main\/fr\/fr_FR\/tom\/medium\/fr_FR-tom-medium\.onnx\.json$/)
+  assert.throws(() => modelUrl('absent'), /inconnu/)
+})
+
+// ---------- audio ----------
+
+await test('Audio : PCM, WAV, rééchantillonnage et niveaux', () => {
+  const pcm = wavFromPcm(silencePcm(100), 16000)
+  const wav = parseWav(pcm)
+  assert.equal(wav.sampleRate, 16000)
+  assert.equal(wav.channels, 1)
+  assert.equal(pcmDurationMs(wav.pcm), 100)
+  assert.equal(pcmDurationMs(toneFrame()), 60)
+  const loud = toneFrame(0.5)
+  assert.ok(rms(loud) > 0.4)
+  assert.equal(rms(Buffer.alloc(0)), 0)
+  assert.ok(hasSpeech(Buffer.concat([silencePcm(180), loud, silencePcm(60), loud, loud])))
+  assert.equal(hasSpeech(silencePcm(500)), false)
+  assert.equal(hasSpeech(loud), false, 'une seule trame ne suffit pas')
+  // Rééchantillonnage 22,05 kHz -> 16 kHz : durée conservée à peu près
+  const src = Buffer.alloc(22050 * 2)
+  for (let i = 0; i < 22050; i++) src.writeInt16LE(Math.round(Math.sin(i / 20) * 8000), i * 2)
+  const dst = resamplePcm16(src, 22050, 16000)
+  assert.ok(Math.abs(dst.length / 2 - 16000) <= 2)
+  const stereo = wavFromPcm(Buffer.concat([loud, loud]), 16000, 2)
+  const mono16 = wavToPcm16k(stereo)
+  assert.equal(mono16.length, loud.length)
+  assert.ok(rms(mono16) > 0.3)
+  assert.throws(() => parseWav(Buffer.from('pas un wav')), /invalide/)
+})
+
+await test('Audio : effets de voix (repli JavaScript sans ffmpeg)', () => {
+  const known = new Set(['alien', 'robot', 'chipmunk', 'demon'])
+  let tested = 0
+  for (const [name, preset] of Object.entries(VOICE_PRESETS)) {
+    const effect = fallbackEffectName(preset)
+    if (!preset.effects) {
+      assert.equal(effect, '')
+      continue
+    }
+    // Les effets reconnus (ceux des presets alien / robot / chipmunk / demon) ont un repli JS
+    assert.ok(effect === '' || known.has(effect), `effet ${name} : ${effect}`)
+    if (!effect) continue
+    const src = Buffer.alloc(3200 * 2)
+    for (let i = 0; i < 3200; i++) src.writeInt16LE(Math.round(Math.sin(i / 8) * 12000), i * 2)
+    const out = applyFallbackEffect(src, effect)
+    assert.equal(out.length, src.length)
+    assert.ok(rms(out) > 0.05, `effet ${effect} audible`)
+    assert.notEqual(out.toString('base64'), src.toString('base64'), `effet ${effect} modifie le son`)
+    tested++
+  }
+  for (const n of known) assert.ok(VOICE_PRESETS[n]?.effects, `preset ${n} avec effet`)
+  assert.ok(tested >= 4)
+})
+
+await test('Texte pour la voix : nettoyage et découpage', () => {
+  const cleaned = cleanForSpeech('**Salut** toi 😀 https://exemple.fr')
+  assert.match(cleaned, /Salut/)
+  assert.ok(!cleaned.includes('**') && !cleaned.includes('http') && !cleaned.includes('😀'))
+  const parts = splitForSpeech(
+    `Bonjour. ${'Voici une phrase un peu longue, avec une virgule, puis la suite qui continue encore et encore pour dépasser la limite. '.repeat(3)}`,
+  )
+  assert.ok(parts.length >= 2)
+  assert.ok(parts.every((p) => p.length <= 240))
+  assert.deepEqual(splitForSpeech('   '), [])
+})
+
+// ---------- phrases & dialogue ----------
+
+await test('Phrases : takeSentences découpe sans perdre de texte', () => {
+  const a = takeSentences('Bonjour. Ça va ? Oui')
+  assert.deepEqual(a.sentences, ['Bonjour.', 'Ça va ?'])
+  assert.equal(a.rest, 'Oui')
+  const b = takeSentences('Première ligne\nSeconde ligne…')
+  assert.deepEqual(b.sentences, ['Première ligne', 'Seconde ligne…'])
+  assert.equal(b.rest, '')
+  const long = takeSentences('a'.repeat(250))
+  assert.ok(long.sentences.length >= 1 && long.sentences[0].length <= 181)
+  const c = takeSentences('')
+  assert.deepEqual(c, { sentences: [], rest: '' })
+})
+
+await test('Dialogue : réponse en flux envoyée phrase par phrase et historique conservé', async () => {
+  const kv = await newKv('dialog')
+  const settings = new Settings(kv)
+  settings.set('botName', 'Nova')
+  settings.set('model', 'test/model')
+  settings.set('personality', 'drôle')
+  const requests = []
+  const client = {
+    chat: async (args) => {
+      requests.push(args)
+      const pieces = args.onDelta ? ['Bonjour. ', 'Comment', ' ça va ?'] : []
+      for (const p of pieces) args.onDelta(p)
+      return { text: 'Bonjour. Comment ça va ?' }
+    },
+  }
+  const dialog = new CallDialog({ client, settings, ownerName: 'Alex', peerName: 'Bob', direction: 'outgoing', language: 'fr' })
+  const said = []
+  const text = await dialog.greet({ onSentence: (s) => said.push(s) })
+  assert.deepEqual(said, ['Bonjour.', 'Comment ça va ?'])
+  assert.match(text, /Bonjour/)
+  // Les messages de l'IA ne sont visibles que si un tour « user » précède (exigence des modèles)
+  assert.equal(dialog.history.length, 0)
+  assert.match(dialog.system, /Alex/)
+  assert.match(dialog.system, /Bob/)
+  assert.match(dialog.system, /français/)
+
+  // 1er échange : le modèle voit la question et l'historique est conservé
+  const said2 = []
+  const reply = await dialog.respond('Tu vas bien ?', { onSentence: (s) => said2.push(s) })
+  assert.ok(reply.length > 0)
+  assert.deepEqual(said2, ['Bonjour.', 'Comment ça va ?'])
+  let sent = requests.at(-1).messages
+  assert.equal(sent[0].role, 'system')
+  assert.ok(sent.some((m) => m.role === 'user' && m.content === 'Tu vas bien ?'))
+  assert.equal(requests.at(-1).model, 'test/model')
+  assert.equal(requests.at(-1).reasoning, false)
+  assert.equal(dialog.history.length, 2)
+
+  // 2e échange : l'IA se souvient de sa réponse précédente (elle comprend la conversation)
+  await dialog.respond('Et sinon ?', { onSentence: () => {} })
+  sent = requests.at(-1).messages
+  assert.ok(sent.some((m) => m.role === 'assistant' && /Bonjour/.test(m.content)))
+  assert.ok(sent.some((m) => m.role === 'user' && m.content === 'Tu vas bien ?'))
+  assert.ok(sent.some((m) => m.role === 'user' && m.content === 'Et sinon ?'))
+  assert.equal(sent[0].content, dialog.system)
+
+  // Réponse non-streamée (client sans onDelta) : tout le texte est dit
+  const plain = new CallDialog({ client: { chat: async () => ({ text: 'Un. Deux. Trois.' }) }, settings, ownerName: '', peerName: '' })
+  const said3 = []
+  await plain.respond('Salut', { onSentence: (s) => said3.push(s) })
+  assert.deepEqual(said3, ['Un.', 'Deux.', 'Trois.'])
+
+  // Panne de l'IA : pas de réponse inventée, historique nettoyé
+  const broken = new CallDialog({ client: { chat: async () => { throw new Error('panne') } }, settings, ownerName: '', peerName: '', log: silent })
+  assert.equal(await broken.respond('Coucou'), '')
+  assert.equal(broken.history.some((m) => m.content === 'Coucou'), false)
+
+  const sys = callSystemPrompt({ settings, ownerName: 'Alex', direction: 'incoming', peerName: 'Bob' })
+  assert.match(sys, /c'est toi qui décroches/)
+  assert.ok(CallDialog.FALLBACK_LINE.length > 10)
+  await kv.close()
+})
+
+// ---------- file de parole & session d'appel ----------
+
+await test('File de parole : joue dans l’ordre et se coupe à l’interruption', async () => {
+  const played = []
+  let release = null
+  let stopped = 0
+  const queue = new SpeechQueue({
+    synth: async (text) => Buffer.from(text),
+    play: async (pcm) => {
+      played.push(pcm.toString())
+      if (pcm.toString() === 'Un.') {
+        await new Promise((r) => {
+          release = r
+        })
+      }
+    },
+    stop: () => {
+      stopped++
+      release?.()
+    },
+    log: silent,
+  })
+  const idle = new Promise((r) => queue.once('idle', r))
+  queue.say('Un.')
+  queue.say('Deux.')
+  await sleep(20)
+  assert.deepEqual(played, ['Un.'])
+  assert.equal(queue.queue.length, 1)
+  queue.interrupt()
+  await idle
+  assert.equal(stopped, 1)
+  assert.deepEqual(played, ['Un.'], 'la phrase suivante ne doit pas être jouée après interruption')
+  assert.equal(queue.speaking, false)
+  assert.equal(queue.queue.length, 0)
+
+  // Après interruption, la file marche encore
+  played.length = 0
+  release = null
+  const idle2 = new Promise((r) => queue.once('idle', r))
+  queue.say('Trois.')
+  queue.say('Quatre.')
+  await idle2
+  assert.deepEqual(played, ['Trois.', 'Quatre.'])
+  await sleep(10)
+})
+
+class FakeMedia extends EventEmitter {
+  constructor() {
+    super()
+    this.played = []
+    this.stopped = 0
+    this.closed = false
+    this.playGate = null
+  }
+  async play(pcm) {
+    this.played.push(pcm)
+    if (this.playGate) await this.playGate
+  }
+  stopPlayback() {
+    this.stopped++
+  }
+  close() {
+    this.closed = true
+  }
+}
+
+await test('Session d’appel : écoute, transcrit, répond à la voix et raccroche', async () => {
+  const media = new FakeMedia()
+  const transcripts = []
+  const ttsCalls = []
+  const tts = {
+    synthesize: async (text, voice) => {
+      ttsCalls.push({ text, voice })
+      return Buffer.alloc(1600)
+    },
+  }
+  const transcriber = { transcribe: async () => 'bonjour' }
+  const dialogCalls = []
+  const dialog = {
+    greet: async () => 'Allô ?',
+    respond: async (text, { onSentence } = {}) => {
+      dialogCalls.push(text)
+      onSentence?.('Bonjour, ça va bien.')
+      onSentence?.('Et toi ?')
+      return 'Bonjour, ça va bien. Et toi ?'
+    },
+  }
+  const session = new CallSession({
+    media,
+    dialog,
+    tts,
+    transcriber,
+    voice: 'robot',
+    log: silent,
+    config: { greeting: false, silenceMs: 120, threshold: 0.02, bargeIn: false },
+    onTranscript: (who, text) => transcripts.push({ who, text }),
+  })
+  const ended = new Promise((r) => session.once('end', r))
+  await session.start()
+
+  // 1) L'interlocuteur parle 420 ms puis se tait 300 ms -> fin de phrase détectée
+  media.emit('pcm', Buffer.concat([toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame()]))
+  media.emit('pcm', silentFrames(8))
+  await sleep(150)
+  assert.deepEqual(dialogCalls, ['bonjour'])
+  assert.equal(ttsCalls.length, 2)
+  assert.ok(ttsCalls.every((c) => c.voice === 'robot'))
+  assert.equal(media.played.length, 2)
+  assert.ok(transcripts.some((t) => t.who === 'user' && t.text === 'bonjour'))
+  assert.ok(transcripts.some((t) => t.who === 'assistant' && /Bonjour/.test(t.text)))
+
+  session.stop('local')
+  const info = await ended
+  assert.equal(info.reason, 'local')
+  assert.equal(media.closed, true)
+  await sleep(10)
+})
+
+await test('Session d’appel : barge-in coupe l’IA quand l’interlocuteur reparle', async () => {
+  const media = new FakeMedia()
+  let releasePlay
+  media.playGate = new Promise((r) => {
+    releasePlay = r
+  })
+  const tts = { synthesize: async () => Buffer.alloc(1600) }
+  const transcriber = { transcribe: async () => 'stop' }
+  let turns = 0
+  const dialog = {
+    greet: async () => '',
+    respond: async (text, { onSentence } = {}) => {
+      turns++
+      onSentence?.('Une longue phrase.')
+      onSentence?.('Puis une autre.')
+      return 'Une longue phrase. Puis une autre.'
+    },
+  }
+  const session = new CallSession({
+    media,
+    dialog,
+    tts,
+    transcriber,
+    log: silent,
+    config: { greeting: false, silenceMs: 120, threshold: 0.02, bargeIn: true, bargeInMs: 180 },
+  })
+  await session.start()
+  // Déclenche une réponse : 7 trames voix + 4 silences (240 ms > 120 ms)
+  media.emit('pcm', Buffer.concat([toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame()]))
+  media.emit('pcm', silentFrames(4))
+  await sleep(80)
+  assert.equal(turns, 1)
+  assert.equal(session.speech.speaking, true, 'l’IA est en train de parler')
+  const genBefore = session.generation
+  // L'interlocuteur reparle par-dessus : 4 trames (240 ms > 180 ms) -> barge-in
+  media.emit('pcm', Buffer.concat([toneFrame(), toneFrame(), toneFrame(), toneFrame()]))
+  await sleep(30)
+  assert.ok(session.generation > genBefore, 'génération invalidée')
+  assert.ok(media.stopped >= 1, 'lecture coupée')
+  assert.equal(session.speech.queue.length, 0)
+  releasePlay()
+  session.stop('local')
+  await sleep(10)
+})
+
+// ---------- commandes & réglages ----------
+
+class FakeWA extends EventEmitter {
+  constructor() {
+    super()
+    this.me = { id: '33600000000@s.whatsapp.net', lid: '99999999@lid', number: '33600000000', name: 'Alex' }
+    this.connected = true
+    this.sent = []
+    this.botIds = new Set()
+    this.count = 0
+    this.unknown = new Set()
+  }
+  selfJid() {
+    return this.me.id
+  }
+  myIds() {
+    return [this.me.id, this.me.lid]
+  }
+  isBotMessage(id) {
+    return this.botIds.has(id)
+  }
+  async send(jid, content) {
+    const id = `BOT${++this.count}`
+    this.botIds.add(id)
+    this.sent.push({ jid, text: content?.text ?? '', content })
+    return { key: { id, remoteJid: jid, fromMe: true } }
+  }
+  async react() {
+    return true
+  }
+  async presence() {}
+  async downloadMedia(msg) {
+    return msg._buf || Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4])
+  }
+  async deleteForEveryone() {}
+  async groupMetadata() {
+    return null
+  }
+  async checkNumber(digits) {
+    return this.unknown.has(digits) ? null : `${digits}@s.whatsapp.net`
+  }
+  async pnForLid() {
+    return null
+  }
+  publicStatus() {
+    return { connected: this.connected, status: this.connected ? 'connecté' : 'déconnecté' }
+  }
+}
+
+let seq = 0
+const stamp = () => Math.floor(Date.now() / 1000)
+const incoming = (remoteJid, body, { fromMe = false, pushName = 'Alex' } = {}) => ({
+  key: { remoteJid, fromMe, id: `V${++seq}` },
+  message: { conversation: body },
+  pushName,
+  messageTimestamp: stamp(),
+})
+
+await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, statut)', async () => {
+  const kv = await newKv('commands')
+  const settings = new Settings(kv)
+  settings.set('replyDelay', 0)
+  settings.set('ownerName', 'Alex')
+  const wa = new FakeWA()
+  const ai = {
+    calls: [],
+    client: { configured: true, listModels: async () => [] },
+    async reply() {
+      return { text: 'ok', files: [], cmds: [], schedules: [], tags: [] }
+    },
+  }
+  const calls = {
+    ready: true,
+    placed: [],
+    stops: [],
+    active: [],
+    async place(opts) {
+      this.placed.push(opts)
+    },
+    stop(opts) {
+      this.stops.push(opts)
+      return 1
+    },
+    describeActive() {
+      return this.active
+    },
+  }
+  const config = { prefix: '.', botName: 'Nova', ownerName: 'Alex', timeZone: 'Europe/Paris', defaultCountryCode: '33' }
+  const bot = new Bot({ wa, kv, settings, ai, config, log: silent, calls })
+  const self = wa.me.id
+  const friend = '33611111111@s.whatsapp.net'
+  const group = '120363000000000001@g.us'
+  const up = async (msg, wait = 50) => {
+    await bot.onUpsert({ messages: [msg], type: 'notify' })
+    await sleep(wait)
+  }
+  const last = () => wa.sent.at(-1).text
+
+  // .help : les appels sont documentés, dans un seul message (pas de découpage)
+  await up(incoming(self, '.help', { fromMe: true }))
+  const help = last()
+  assert.ok(help.includes('.aicall') && help.includes('.autoaicall') && help.includes('.voix'), help.slice(-300))
+  assert.match(help, /Appels vocaux IA/)
+
+  // .voix : liste puis choix par numéro et par nom
+  await up(incoming(self, '.voix', { fromMe: true }))
+  assert.match(last(), /Voix de l'IA au téléphone/)
+  assert.match(last(), /1\.\* 👩 Femme/)
+  await up(incoming(self, '.voix 2', { fromMe: true }))
+  assert.equal(settings.get('voice'), 'homme')
+  assert.match(last(), /Homme/)
+  await up(incoming(self, '.voix alien', { fromMe: true }))
+  assert.equal(settings.get('voice'), 'alien')
+  await up(incoming(self, '.voix inconnue', { fromMe: true }))
+  assert.match(last(), /Voix inconnue/)
+  assert.equal(settings.get('voice'), 'alien', 'un nom inconnu ne change pas la voix')
+  // La voix est persistée dans les réglages
+  const kv2 = await newKv('commands-reload')
+  const s1 = new Settings(kv2)
+  s1.set('voice', 'robot')
+  const s2 = new Settings(kv2)
+  assert.equal(s2.get('voice'), 'robot')
+  await kv2.close()
+
+  // .autoaicall : refusé dans « Moi » et dans un groupe, activable dans la discussion d'un contact
+  await up(incoming(self, '.autoaicall', { fromMe: true }))
+  assert.match(last(), /discussion avec un contact/)
+  assert.equal(settings.isCallEnabled([self]), false)
+  await up(incoming(group, '.autoaicall', { fromMe: true }))
+  assert.match(last(), /appels WhatsApp sont privés/)
+  await up(incoming(friend, '.autoaicall', { fromMe: true }))
+  assert.match(last(), /Appels IA : \*activé ✅\*/)
+  assert.equal(settings.isCallEnabled([friend]), true)
+  await up(incoming(friend, '.autoaicall off', { fromMe: true }))
+  assert.match(last(), /désactivé/)
+  assert.equal(settings.isCallEnabled([friend]), false)
+  // Bascule sans argument
+  await up(incoming(friend, '.autoaicall', { fromMe: true }))
+  assert.equal(settings.isCallEnabled([friend]), true)
+  // .stop ici coupe aussi les appels entrants
+  await up(incoming(friend, '.stop', { fromMe: true }))
+  assert.equal(settings.isCallEnabled([friend]), false)
+
+  // .aicall dans une discussion avec un contact : appelle ce contact sans numéro
+  await up(incoming(friend, '.aicall', { fromMe: true }))
+  assert.equal(calls.placed.length, 1)
+  assert.deepEqual(calls.placed[0], { jid: friend, originChat: friend, self: false })
+  assert.match(last(), /a décroché/)
+
+  // .aicall depuis « Moi » : sans numéro -> demande un numéro ; avec numéro -> appelle
+  await up(incoming(self, '.aicall', { fromMe: true }))
+  assert.match(last(), /précise qui appeler/)
+  assert.equal(calls.placed.length, 1)
+  await up(incoming(self, '.aicall +33 6 12 34 56 78', { fromMe: true }))
+  assert.equal(calls.placed.length, 2)
+  assert.deepEqual(calls.placed[1], { jid: '33612345678@s.whatsapp.net', originChat: self, self: true })
+  // Numéro local (0…) converti avec l'indicatif du pays
+  await up(incoming(self, '.aicall 06 98 76 54 32', { fromMe: true }))
+  assert.equal(calls.placed.at(-1).jid, '33698765432@s.whatsapp.net')
+  // Numéro inconnu de WhatsApp
+  wa.unknown.add('33600000001')
+  await up(incoming(self, '.aicall +33600000001', { fromMe: true }))
+  assert.match(last(), /❌/)
+  assert.equal(calls.placed.length, 3)
+  // Impossible de s'appeler soi-même
+  await up(incoming(self, '.aicall +33600000000', { fromMe: true }))
+  assert.match(last(), /toi-même/)
+  // Groupe sans numéro -> demande un numéro
+  await up(incoming(group, '.aicall', { fromMe: true, pushName: 'Bob' }))
+  assert.match(last(), /Dans un groupe, précise le numéro/)
+
+  // .aicall statut / stop
+  calls.active = [{ direction: 'outgoing', peerName: 'Bob', durationMs: 65000, turns: 2, pending: false }]
+  await up(incoming(self, '.aicall statut', { fromMe: true }))
+  assert.match(last(), /Appels IA en cours\* \(1\)/)
+  assert.match(last(), /Bob.*1 min 05 s|Bob.*01:05/)
+  await up(incoming(self, '.aicall stop', { fromMe: true }))
+  assert.match(last(), /Appel IA raccroché/)
+  assert.equal(calls.stops.at(-1).self, true)
+
+  // Service indisponible / pas prêt
+  calls.ready = false
+  await up(incoming(friend, '.aicall', { fromMe: true }))
+  assert.match(last(), /pas disponibles/)
+  calls.ready = true
+  bot.calls = null
+  await up(incoming(friend, '.aicall', { fromMe: true }))
+  assert.match(last(), /indisponible/)
+  bot.calls = calls
+
+  // .reglages et .statut mentionnent les appels et la voix
+  await up(incoming(self, '.reglages', { fromMe: true }))
+  assert.match(last(), /Voix de l'IA au téléphone/)
+  await up(incoming(self, '.statut', { fromMe: true }))
+  assert.match(last(), /Appels vocaux IA : prêts/)
+
+  await kv.close()
+})
+
+await test('Appels : numéros tapés, durée et réglages par défaut', () => {
+  assert.equal(parseCallNumber('+33 6 12 34 56 78'), '33612345678')
+  assert.equal(parseCallNumber('0033 6 12 34 56 78'), '33612345678')
+  assert.equal(parseCallNumber('0612345678', '33'), '33612345678')
+  assert.equal(parseCallNumber('+33 06 12 34 56 78'), '33612345678')
+  assert.throws(() => parseCallNumber('abc'))
+  assert.throws(() => parseCallNumber('123'))
+  assert.equal(formatCallDuration(0), '0 s')
+  assert.equal(formatCallDuration(65000), '1 min 05 s')
+  assert.equal(formatCallDuration(3_725_000), '62 min 05 s')
+  const d = new Settings({ get: () => null, set: () => {}, kind: 'test' })
+  assert.ok(d.get('voice'))
+  assert.equal(d.get('callBargeIn'), true)
+  assert.equal(d.isCallEnabled(['x@s.whatsapp.net']), false)
+})
+
+await fs.rm(tmp, { recursive: true, force: true }).catch(() => {})
+const failed = results.filter((ok) => !ok).length
+console.log(`\n${results.length - failed}/${results.length} tests réussis (appels vocaux IA)`)
+process.exit(failed ? 1 : 0)

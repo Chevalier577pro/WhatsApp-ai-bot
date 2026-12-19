@@ -1,6 +1,9 @@
 import { DEFAULT_SETTINGS, PUBLIC_AI_HARD_MAX } from '../settings.js'
 import { createMediaCommands } from './media.js'
 import { WHEN_HELP, parseDurationMinutes, parseWhen } from '../utils/when.js'
+import { isGroupJid, isPnJid, normalizeJid } from './message.js'
+import { formatCallDuration } from '../voice/service.js'
+import { normalizeVoice, voiceKey, voiceList, voicePreset } from '../voice/voices.js'
 
 /** Une commande « publique » renvoie PASS quand elle ne doit rien faire : le message est alors traité normalement (par l'IA). */
 export const PASS = Symbol('pass')
@@ -80,22 +83,28 @@ export function createCommands(bot) {
     settings.setActive('ai', t.ids, false)
     settings.setActive('meai', t.ids, false)
     settings.setActive('aai', t.ids, false)
+    const hadCalls = settings.isCallEnabled(t.ids)
+    settings.setActive('aicall', t.ids, false)
+    bot.calls?.stop({ ids: t.ids })
     bot.cancel(t.chat)
-    return say('⛔ IA désactivée dans cette discussion.')
+    return say(hadCalls ? '⛔ IA désactivée dans cette discussion (et appels IA entrants coupés).' : '⛔ IA désactivée dans cette discussion.')
   }
 
   async function stopAll({ say }) {
     settings.clearMode('ai')
     settings.clearMode('meai')
     settings.clearMode('aai')
+    settings.clearMode('aicall')
     bot.cancelAll()
+    bot.calls?.stop({ self: true })
     return say('⛔ IA désactivée dans *toutes* les discussions.')
   }
 
   async function listActive({ say }) {
-    const { ai: aiChats, meai: meaiChats, aai: aaiChats } = bot.activeList()
+    const { ai: aiChats, meai: meaiChats, aai: aaiChats, aicall: callChats } = bot.activeList()
     const fmt = (ids) => (ids.length ? ids.map((id) => `- ${bot.label(id)}`).join('\n') : '- _aucune_')
     const temps = [...new Map(settings.tempList().map(([id, until]) => [bot.resolveAlias(id), until])).entries()]
+    const liveCalls = bot.calls?.describeActive(null, true) || []
     return say(
       [
         '📋 *Discussions actives*',
@@ -108,6 +117,10 @@ export function createCommands(bot) {
         '',
         `🙋 *L'IA te répond aussi* (${aaiChats.length})`,
         fmt(aaiChats),
+        '',
+        `📞 *Appels IA automatiques* (${callChats.length})`,
+        fmt(callChats),
+        ...(liveCalls.length ? [`📞 *Appels IA en cours* (${liveCalls.length})`, ...liveCalls.map((c) => `- ${c.direction === 'outgoing' ? '📤' : '📥'} ${c.peerName} — ${c.pending ? 'sonnerie…' : formatCallDuration(c.durationMs || 0)}`)] : []),
         ...(temps.length ? ['', `⏱️ *Sessions .ai temporaires* (${temps.length})`, ...temps.map(([id, until]) => `- ${bot.label(id)} — encore ${formatDuration(until - Date.now())}`)] : []),
       ].join('\n'),
     )
@@ -129,6 +142,139 @@ export function createCommands(bot) {
       : "\nL'IA ne répond plus à tes propres messages ici."
     const warn = on && !ai.client.configured ? "\n⚠️ NVIDIA_API_KEY manquante : l'IA ne pourra pas répondre." : ''
     return say(`🙋 L'IA te répond aussi : *${on ? 'activé ✅' : 'désactivé ⛔'}*${extra}${warn}`)
+  }
+
+  // ---------- appels vocaux IA (.autoaicall / .aicall / .voix) ----------
+
+  /** .autoaicall [on/off] : l'IA répond aux appels WhatsApp entrants de ce contact (vrai appel, pas de lien). */
+  async function autoAiCall({ t, arg, say }) {
+    if (t.self) {
+      return say(
+        `📞 *${P}autoaicall* s'active dans la discussion avec un contact (pas dans « Moi »).\nOuvre la discussion du contact et tape *${P}autoaicall* : quand il t'appelle, l'IA décroche à ta place avec la voix *${voicePreset(settings.get('voice')).label}* (modifiable avec *${P}voix*).`,
+      )
+    }
+    if (t.isGroup) {
+      return say(`📞 Les appels WhatsApp sont privés : ouvre la discussion avec le contact et tape *${P}autoaicall* là-bas.`)
+    }
+    const wanted = parseSwitch(arg)
+    const on = wanted === null ? !settings.isCallEnabled(t.ids) : wanted
+    settings.setActive('aicall', t.ids, on)
+    if (!on) {
+      const stopped = bot.calls?.stop({ ids: t.ids }) || 0
+      return say(`📞 Appels IA : *désactivé ⛔*\nQuand ce contact t'appelle, ton téléphone sonne normalement.${stopped ? '\n_Appel IA en cours raccroché._' : ''}`)
+    }
+    const voice = voicePreset(settings.get('voice'))
+    const warn = !ai.client.configured ? "\n⚠️ NVIDIA_API_KEY manquante : l'IA ne pourra pas répondre aux appels." : ''
+    const notReady = !bot.calls?.ready ? "\n⚠️ Service d'appels en cours de connexion : patiente quelques secondes." : ''
+    return say(
+      `📞 Appels IA : *activé ✅*\nQuand *${bot.label(t.chat)}* t'appelle, l'IA décroche à ta place et répond avec la voix ${voice.emoji} *${voice.label}* (change-la avec *${P}voix*).\n_Sur ton téléphone, l'appel sera pris par le bot (il ne sonnera plus chez toi). *${P}autoaicall off* pour rendre la main à ton téléphone._${warn}${notReady}`,
+    )
+  }
+
+  /** .voix [numéro ou nom] : choisit la voix de l'IA pendant les appels. */
+  async function voiceCmd({ arg, say }) {
+    const list = voiceList()
+    const cur = voiceKey(settings.get('voice'))
+    const curPreset = voicePreset(cur)
+    const a = String(arg || '').trim()
+    if (!a) {
+      return say(
+        [
+          `🗣️ *Voix de l'IA au téléphone* : ${curPreset.emoji} *${curPreset.label}*`,
+          '',
+          ...list.map((v, i) => `*${i + 1}.* ${v.emoji} ${v.label}${v.key === cur ? ' ✅' : ''}`),
+          '',
+          `👉 *${P}voix <numéro ou nom>* pour choisir (ex : *${P}voix 2*, *${P}voix alien*, *${P}voix robot*)`,
+        ].join('\n'),
+      )
+    }
+    let key = null
+    if (/^\d+$/.test(a)) key = list[Number(a) - 1]?.key || null
+    else key = normalizeVoice(a)
+    if (!key) {
+      return say(`❌ Voix inconnue : *${a}*.\nTape *${P}voix* pour voir la liste (numéros ou noms : femme, homme, alien, robot…).`)
+    }
+    settings.set('voice', key)
+    const v = voicePreset(key)
+    return say(`🗣️ Voix de l'IA au téléphone : ${v.emoji} *${v.label}* ✅\n_Utilisée aux prochains appels (voix Piper française, gratuite et hors ligne)._`)
+  }
+
+  /** .aicall [numéro|nom|stop|statut] : passe un vrai appel WhatsApp et l'IA parle à la voix. */
+  async function aiCall({ t, arg, say }) {
+    const a = String(arg || '').trim()
+    if (/^(stop|raccroche|raccrocher|hangup|end|fin)$/i.test(a)) {
+      if (!bot.calls) return say("❌ Service d'appels indisponible.")
+      const n = bot.calls.stop({ ids: t.ids, self: t.self })
+      return say(n ? `📞 Appel${n > 1 ? 's' : ''} IA raccroché${n > 1 ? 's' : ''}.` : `📞 Aucun appel IA en cours${t.self ? '' : ' ici'}.`)
+    }
+    if (/^(statut|status|etat|état|en-cours)$/i.test(a)) {
+      if (!bot.calls) return say("❌ Service d'appels indisponible.")
+      const list = bot.calls.describeActive(t.ids, t.self)
+      if (!list.length) {
+        return say(`📞 Aucun appel IA en cours${t.self ? '' : ' ici'}.\n👉 *${P}aicall* (dans une discussion) ou *${P}aicall +33612345678* (depuis « Moi ») pour appeler • *${P}autoaicall* pour répondre aux appels entrants.`)
+      }
+      return say(
+        [
+          `📞 *Appels IA en cours* (${list.length})`,
+          ...list.map((c) => {
+            const arrow = c.direction === 'outgoing' ? '📤' : '📥'
+            const status = c.pending ? 'sonnerie…' : formatCallDuration(c.durationMs || 0)
+            const turns = c.turns ? ` • ${c.turns} échange${c.turns > 1 ? 's' : ''}` : ''
+            return `- ${arrow} *${c.peerName || c.jid}* — ${status}${turns}`
+          }),
+          '',
+          `Pour raccrocher : *${P}aicall stop*`,
+        ].join('\n'),
+      )
+    }
+    if (/^(aide|help|\?)$/i.test(a)) {
+      return say(`📞 *${P}aicall* : l'IA passe un vrai appel WhatsApp et parle à la voix.\n- *${P}aicall* dans une discussion avec un contact : appelle ce contact.\n- *${P}aicall +33612345678* (ou un nom de contact connu) : appelle ce numéro, où que tu sois.\n- *${P}aicall statut* : appels en cours.\n- *${P}aicall stop* : raccroche.\nVoix : *${P}voix* • Réponse auto aux appels entrants : *${P}autoaicall*`)
+    }
+    if (!bot.calls) return say("❌ Service d'appels indisponible.")
+    if (!bot.calls.ready) {
+      return say("❌ Les appels WhatsApp ne sont pas disponibles pour l'instant (bot non connecté ou service en cours de démarrage).")
+    }
+
+    let dest = null
+    if (!a) {
+      if (t.self) {
+        return say(`📞 Depuis « Moi », précise qui appeler : *${P}aicall +33612345678* (ou le nom d'un contact connu).\nDans une discussion avec un contact, *${P}aicall* tout court l'appelle directement.`)
+      }
+      if (t.isGroup) {
+        return say(`📞 Dans un groupe, précise le numéro à appeler : *${P}aicall +33612345678* (ou le nom d'un contact connu).`)
+      }
+      let target = bot.resolveAlias(t.chat)
+      if (!isPnJid(target)) {
+        const pn = await wa.pnForLid(target).catch(() => null)
+        if (pn) target = normalizeJid(pn)
+      }
+      dest = { jid: target, label: bot.label(t.chat) }
+    } else {
+      try {
+        dest = await bot.agent.resolveRecipient(a, { here: t.chat })
+      } catch (err) {
+        return say(`❌ ${err?.message || err}`)
+      }
+    }
+
+    const target = normalizeJid(dest?.jid)
+    if (!target || isGroupJid(target) || !/@(s\.whatsapp\.net|lid)$/.test(target)) {
+      return say(`❌ Impossible d'appeler cette destination.`)
+    }
+    if (bot.isSelf([target])) {
+      return say(`❌ Tu ne peux pas t'appeler toi-même : donne le numéro d'un contact (ex : *${P}aicall +33612345678*).`)
+    }
+    const label = dest.label && dest.label !== 'cette discussion' ? dest.label : bot.label(target)
+    const voice = voicePreset(settings.get('voice'))
+    await say(
+      `📞 *Appel IA* vers ${label}…\n_Préparation de la voix ${voice.emoji} ${voice.label} (le tout premier appel télécharge la voix et l'écoute : jusqu'à 1-2 min). Décroche et parle normalement, tu peux couper la parole à l'IA._`,
+    )
+    try {
+      await bot.calls.place({ jid: target, originChat: t.chat, self: t.self })
+      return say(`✅ ${label} a décroché — l'IA est en ligne au téléphone.\n_*${P}aicall stop* pour raccrocher._`)
+    } catch (err) {
+      return say(`❌ ${err?.message || err}`)
+    }
   }
 
   // ---------- modèles ----------
@@ -661,15 +807,17 @@ export function createCommands(bot) {
 
   async function status({ say }) {
     const s = settings.all()
-    const { ai: a, meai: m, aai: x } = bot.activeList()
+    const { ai: a, meai: m, aai: x, aicall: c } = bot.activeList()
     const st = wa.publicStatus()
+    const liveCalls = bot.calls?.describeActive(null, true) || []
     return say(
       [
         `📊 *Statut de ${s.botName}*`,
         `- WhatsApp : ${st.connected ? 'connecté ✅' : st.status}${wa.me?.number ? ` (+${wa.me.number})` : ''}`,
         `- Modèle : ${s.model}`,
         `- Clé NVIDIA : ${ai.client.configured ? 'configurée ✅' : 'manquante ❌'}`,
-        `- Discussions actives : ${a.length} assistant • ${m.length} à ta place • ${x.length} avec ${P}aai`,
+        `- Discussions actives : ${a.length} assistant • ${m.length} à ta place • ${x.length} avec ${P}aai • ${c.length} appels IA`,
+        `- Appels vocaux IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'}${liveCalls.length ? ` • ${liveCalls.length} en cours` : ''} • voix ${voicePreset(s.voice).emoji} ${voicePreset(s.voice).label}`,
         `- Conversations en mémoire : ${memory.count()}`,
         `- Stockage : ${bot.kv.kind === 'mongodb' ? 'MongoDB ✅' : 'fichier local (sans base de données : réglages remis à zéro à chaque redémarrage, la session revient grâce au SESSION_ID)'}`,
         `- En ligne depuis : ${formatDuration(Date.now() - bot.startedAt)}`,
@@ -703,6 +851,8 @@ export function createCommands(bot) {
         `- Raisonnement en direct : ${s.liveThinking ? 'oui' : 'non'}`,
         `- Génération d'images / vidéos : ${s.generation ? 'oui' : 'non'}`,
         `- IA de compréhension (audio / vidéo / image) : ${s.visionModel}`,
+        `- Voix de l'IA au téléphone : ${voicePreset(s.voice).emoji} ${voicePreset(s.voice).label} (${P}voix pour changer)`,
+        `- Appels IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'} • ${P}autoaicall dans une discussion, ${P}aicall pour appeler`,
         `- Préfixe des commandes : ${P}`,
       ].join('\n'),
     )
@@ -722,6 +872,7 @@ export function createCommands(bot) {
   // Une entrée par commande : résumé pour .help, détail et exemples pour .help <commande>
   const HELP_CATS = [
     ['ia', '🤖 IA dans une discussion'],
+    ['appels', '📞 Appels vocaux IA'],
     ['modele', '🧠 Modèle & capacités'],
     ['perso', '🎨 Personnalisation'],
     ['reglages', '⚙️ Réglages'],
@@ -742,11 +893,38 @@ export function createCommands(bot) {
     { cat: 'ia', cmd: 'meai', args: '[on/off]', short: "l'IA répond à ta place, avec ton style", detail: "L'IA répond comme toi, en imitant ton style. Si tu réponds toi-même avant elle, elle se tait. Remplace .ai dans cette discussion.", examples: ['meai', 'meai off'] },
     { cat: 'ia', cmd: 'publicai', args: '[on/off/durée max]', short: 'tes contacts peuvent écrire .ai pour activer l\'IA (max 1 h)', detail: "Si c'est activé, quelqu'un qui t'écrit .ai dans une discussion où l'IA est coupée peut l'activer lui-même pour la durée qu'il choisit (10 min, 30 min, 1h…) : jamais plus de 60 minutes. Il peut l'arrêter avec .ai off. Tu peux régler la durée maximale (en minutes).", examples: ['publicai on', 'publicai 30', 'publicai off'] },
     { cat: 'ia', cmd: 'aai', args: '[on/off]', short: "l'IA te répond aussi à toi ici", detail: "L'IA répond aussi à TES messages dans cette discussion (privée ou groupe), en les citant. Il faut d'abord .ai ou .meai.", examples: ['aai', 'aai off'] },
-    { cat: 'ia', cmd: 'stop', short: "coupe l'IA dans cette discussion", detail: 'Désactive .ai, .meai et .aai dans cette discussion.' },
-    { cat: 'ia', cmd: 'stopall', short: "coupe l'IA partout", detail: "Désactive l'IA dans toutes les discussions." },
+    { cat: 'ia', cmd: 'stop', short: "coupe l'IA dans cette discussion", detail: 'Désactive .ai, .meai, .aai et .autoaicall dans cette discussion (et raccroche un appel IA en cours ici).' },
+    { cat: 'ia', cmd: 'stopall', short: "coupe l'IA partout", detail: "Désactive l'IA dans toutes les discussions (et raccroche tous les appels IA)." },
     { cat: 'ia', cmd: 'actifs', short: "discussions où l'IA est active" },
     { cat: 'ia', cmd: 'ask', args: '<question>', short: 'question directe, réponse dans la discussion', detail: "L'IA répond à ta question directement dans cette discussion (visible par tous). Elle peut aussi envoyer un fichier.", examples: ['ask résume la Révolution française', 'ask fais-moi un CV en page html'] },
     { cat: 'ia', cmd: 'reset', args: '[tout]', short: 'efface la mémoire de cette discussion', detail: "L'IA oublie la conversation ici ; *tout* : dans toutes les discussions.", examples: ['reset', 'reset tout'] },
+    {
+      cat: 'appels',
+      cmd: 'autoaicall',
+      args: '[on/off]',
+      short: "l'IA répond à tes appels entrants ici",
+      detail:
+        "Vrai appel WhatsApp (pas de lien) : quand ce contact t'appelle, l'IA décroche à ta place et parle avec la voix choisie (Piper, gratuite). À activer dans la discussion privée du contact. Le bot doit rester en ligne pendant l'appel (max 20 min) ; ton téléphone ne sonne plus quand l'IA décroche. Le bot te résume l'appel dans « Moi ». L'interlocuteur peut couper la parole à l'IA.",
+      examples: ['autoaicall', 'autoaicall off'],
+    },
+    {
+      cat: 'appels',
+      cmd: 'aicall',
+      args: '[numéro|nom|stop]',
+      short: "appelle et l'IA parle à la voix",
+      detail:
+        "L'IA appelle et parle à la voix (voix choisie avec .voix, réponse instantanée, elle comprend la conversation et se tait si on lui coupe la parole).\n• Dans une discussion avec un contact : *.aicall* tout court l'appelle.\n• Depuis « Moi » (ou partout) : *.aicall +33612345678* ou le nom d'un contact connu.\n• *.aicall statut* : appels en cours • *.aicall stop* : raccrocher.\nLa personne appelée doit décrocher sur son téléphone (max 45 s). Le tout premier appel télécharge la voix et l'écoute (1-2 min).",
+      examples: ['aicall', 'aicall +33612345678', 'aicall stop'],
+    },
+    {
+      cat: 'appels',
+      cmd: 'voix',
+      args: '[nom]',
+      short: "voix de l'IA au téléphone (femme, alien, robot…)",
+      detail:
+        'Choisit la voix de l\'IA au téléphone : femme, homme, femme-2, homme-2, alien, robot, chipmunk (voix aiguë), demon. Tape .voix pour voir la liste numérotée, puis .voix <numéro ou nom>. Toutes les voix sont françaises, gratuites et illimitées (synthèse Piper hors ligne).',
+      examples: ['voix', 'voix 2', 'voix alien', 'voix robot'],
+    },
     { cat: 'modele', cmd: 'models', args: '[page ou mot]', short: 'liste des modèles NVIDIA', detail: 'Liste des modèles NVIDIA par pages de 15, ou recherche par mot.', examples: ['models', 'models 2', 'models llama'] },
     { cat: 'modele', cmd: 'model', args: '<numéro ou nom>', short: 'choisir le modèle', detail: "Change le modèle de l'IA. Il est testé tout de suite ; s'il ne marche pas, l'ancien revient.", examples: ['model 3', 'model deepseek'] },
     { cat: 'modele', cmd: 'vision', args: '[on/off ou modèle]', short: "l'IA comprend les images, vidéos et audios reçus", detail: "Quand on envoie une photo, un modèle de vision la décrit à l'IA, qui peut y réagir et s'en souvenir. *vision <modèle>* change ce modèle, *vision reset* remet celui par défaut.", examples: ['vision', 'vision off', 'vision llama-3.2-90b-vision'] },
@@ -809,7 +987,7 @@ export function createCommands(bot) {
   async function commandList({ arg, say }) {
     const query = String(arg || '').trim().toLowerCase()
     if (query) return say(commandHelp(query))
-    const lines = [`📖 *Aide de ${settings.get('botName')}*`, `_Commandes réservées à toi, sauf 🎵 et ⏰ (ouvertes à tous)${settings.get('publicAi') ? ` et *${P}ai* (activation temporaire par tes contacts)` : ''}._`]
+    const lines = [`📖 *Aide de ${settings.get('botName')}*`, `_Réservé à toi, sauf 🎵 ⏰${settings.get('publicAi') ? ` et *${P}ai* (activation temporaire par tes contacts)` : ''}._`]
     for (const [cat, title] of HELP_CATS) {
       lines.push('', `*${title}*`, ...HELP.filter((h) => h.cat === cat).map((h) => `${usage(h)} — ${h.short}`))
     }
@@ -817,7 +995,7 @@ export function createCommands(bot) {
       '',
       '💡 *Bon à savoir*',
       settings.get('vision')
-        ? "- Envoie une photo, une vidéo ou un vocal puis pose ta question : l'IA de compréhension te répond. Demande-lui de générer une image ou une vidéo : l'IA de génération te l'envoie."
+        ? "- Envoie une photo, vidéo ou vocal avec ta question : l'IA de compréhension répond. Demande une image ou une vidéo : l'IA de génération l'envoie."
         : `- La vision est coupée : *${P}vision on* pour que l'IA voie les photos.`,
       `- *${P}song* / *${P}video* : réponds *1* (fichier), *2* (WhatsApp) ou *3* (les deux en même temps).`,
       "- Demande un fichier (.html, .txt, .csv…) : l'IA l'envoie en pièce jointe.",
@@ -1005,6 +1183,34 @@ export function createCommands(bot) {
         { icon: '🎬', label: 'Génération image / vidéo', value: () => yes(settings.get('generation')), run: generation },
       ],
     ],
+    [
+      '📞 Appels vocaux IA',
+      [
+        {
+          icon: '📞',
+          label: 'Répondre aux appels',
+          value: (t) => (t.self ? '_—_' : t.isGroup ? '_en privé_' : yes(settings.isCallEnabled(t.ids))),
+          run: autoAiCall,
+        },
+        {
+          icon: '🗣️',
+          label: "Voix de l'IA au téléphone",
+          value: () => `${voicePreset(settings.get('voice')).emoji} _${voicePreset(settings.get('voice')).label}_`,
+          run: (a) =>
+            askFor(
+              a,
+              'voix',
+              [
+                `🗣️ Voix actuelle : ${voicePreset(settings.get('voice')).emoji} *${voicePreset(settings.get('voice')).label}*`,
+                '',
+                ...voiceList().map((v, i) => `*${i + 1}.* ${v.emoji} ${v.label}${v.key === voiceKey(settings.get('voice')) ? ' ✅' : ''}`),
+                '',
+                'Réponds avec le *numéro* ou le *nom* de la voix.',
+              ].join('\n'),
+            ),
+        },
+      ],
+    ],
   ]
   const MENU_ITEMS = MENU_SECTIONS.flatMap(([, items]) => items)
   const MENU = [...MENU_ITEMS.map((it, i) => [i + 1, it.icon, it.label]), [0, '❌', 'Fermer le menu']]
@@ -1041,6 +1247,7 @@ export function createCommands(bot) {
   /** Réponses aux questions du menu (le texte que tu envoies après avoir choisi un numéro). */
   const STEPS = {
     ...mediaCmds.STEPS,
+    voix: voiceCmd,
     tempai: (a) => {
       const minutes = parseDurationMinutes(a.arg)
       if (!minutes) {
@@ -1276,6 +1483,12 @@ export function createCommands(bot) {
     files: docsSwitch,
     meai: (a) => toggleMode(a, 'meai'),
     aai: toggleAai,
+    autoaicall: autoAiCall,
+    autoaiappels: autoAiCall,
+    aicall: aiCall,
+    appelai: aiCall,
+    voix: voiceCmd,
+    voice: voiceCmd,
     stop: stopHere,
     stopall: stopAll,
     actifs: listActive,
@@ -1450,7 +1663,7 @@ export function createCommands(bot) {
   // ---------- commandes lancées par l'IA ----------
 
   // Pour toi : tout sauf ce qui est interactif ou sensible. Pour un contact : .song, .video et les petits outils sans danger.
-  const OWNER_AI_BLOCKED = new Set([menu, session, factoryReset, stopAll, programCmd, programAiCmd, mediaCmds.ytCookies])
+  const OWNER_AI_BLOCKED = new Set([menu, session, factoryReset, stopAll, programCmd, programAiCmd, mediaCmds.ytCookies, aiCall])
   const GUEST_AI_ALLOWED = new Set([songFn, videoFn, calcCmd, deCmd, pileCmd, ballCmd, choixCmd, citationCmd, heureCmd])
 
   function canExec(name, perm) {

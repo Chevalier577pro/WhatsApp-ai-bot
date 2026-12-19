@@ -83,6 +83,16 @@ export const config = Object.freeze({
   // Site d'appairage public (génère les SESSION_ID). Le bot n'héberge aucun site.
   pairingSiteUrl: env('PAIRING_SITE_URL', 'https://chevalier577pro.github.io/whatsapp-pairing-site').replace(/\/+$/, ''),
 
+  // Appels IA (voix) : tout est gratuit (voix Piper + reconnaissance whisper.cpp hors ligne)
+  voice: Object.freeze({
+    stt: env('VOICE_STT', 'local').toLowerCase(), // local (hors ligne) | api (modèle audio NVIDIA) | auto
+    sttModel: env('VOICE_STT_MODEL', env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning')),
+    whisperModel: env('VOICE_WHISPER_MODEL', 'base'),
+    language: env('VOICE_LANGUAGE', 'auto'),
+    ringTimeoutSec: Math.max(10, int('CALL_RING_TIMEOUT', 45)),
+    maxMinutes: Math.max(1, int('CALL_MAX_MINUTES', 20)),
+  }),
+
   // .song / .video (tout est facultatif)
   media: Object.freeze({
     ytdlpPath: env('YTDLP_PATH'),

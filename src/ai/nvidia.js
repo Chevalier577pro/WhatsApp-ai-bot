@@ -107,7 +107,7 @@ export class NvidiaClient {
    * Le raisonnement arrive soit dans delta.reasoning_content / delta.reasoning, soit entre <think>…</think> dans le contenu.
    * -> même forme qu'une réponse non diffusée : { choices: [{ message: { content }, finish_reason }], model, usage }
    */
-  async #stream(path, { body, timeoutMs, onThinking }) {
+  async #stream(path, { body, timeoutMs, onThinking, onDelta }) {
     const res = await this.#send(path, { method: 'POST', body, timeoutMs, accept: 'text/event-stream' })
     if (!res.body?.getReader) return res.json() // pas de flux (ex : faux client de test) : réponse classique
     const reader = res.body.getReader()
@@ -119,6 +119,9 @@ export class NvidiaClient {
     let usage = null
     let model = null
     let lastSent = ''
+    let sentVisible = 0
+    // retire les blocs de raisonnement éventuels du texte visible
+    const stripThink = (s) => s.replace(/\x3c(think|thinking)>[\s\S]*?(?:\x3c\/(think|thinking)>|$)/gi, '')
     const notify = () => {
       let thinking = reasoning
       if (!thinking) {
@@ -128,8 +131,18 @@ export class NvidiaClient {
       if (thinking && thinking !== lastSent) {
         lastSent = thinking
         try {
-          onThinking(thinking)
+          onThinking?.(thinking)
         } catch {}
+      }
+      if (typeof onDelta === 'function') {
+        const visible = stripThink(content)
+        if (visible.length > sentVisible) {
+          const piece = visible.slice(sentVisible)
+          sentVisible = visible.length
+          try {
+            onDelta(piece)
+          } catch {}
+        }
       }
     }
     const handle = (line) => {
@@ -188,11 +201,12 @@ export class NvidiaClient {
   /**
    * maxTokens <= 0 ou null : illimité (le modèle s'arrête à sa propre limite).
    * onThinking(texte) : réponse en flux, appelée pendant que le modèle réfléchit (raisonnement en direct).
+   * onDelta(morceau) : appelé à chaque morceau de texte visible (pour parler pendant que le modèle écrit).
    * extra : champs supplémentaires du corps de la requête (ex : mm_processor_kwargs pour l'audio / la vidéo).
    */
-  async chat({ model, messages, temperature = 0.7, maxTokens = 1024, reasoning = false, onThinking = null, extra = null }) {
+  async chat({ model, messages, temperature = 0.7, maxTokens = 1024, reasoning = false, onThinking = null, onDelta = null, extra = null, stream = null }) {
     const unlimited = !(Number(maxTokens) > 0)
-    const streaming = typeof onThinking === 'function'
+    const streaming = typeof onThinking === 'function' || typeof onDelta === 'function' || stream === true
     const body = { model, messages, temperature, top_p: 0.95, stream: streaming }
     if (!unlimited) body.max_tokens = Number(maxTokens)
     if (extra) Object.assign(body, extra)
@@ -202,7 +216,7 @@ export class NvidiaClient {
     if (/nemotron|qwen3|deepseek-v3\.[1-9]|glm-4\.[5-9]/i.test(model)) {
       body.chat_template_kwargs = { enable_thinking: !!reasoning, thinking: !!reasoning }
     }
-    const call = () => (streaming ? this.#stream('/chat/completions', { body, timeoutMs, onThinking }) : this.#request('/chat/completions', { method: 'POST', body, timeoutMs }))
+    const call = () => (streaming ? this.#stream('/chat/completions', { body, timeoutMs, onThinking, onDelta }) : this.#request('/chat/completions', { method: 'POST', body, timeoutMs }))
     let data
     try {
       data = await call()

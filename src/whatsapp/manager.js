@@ -55,6 +55,7 @@ export class WhatsAppManager extends EventEmitter {
     this.msgRetryCounterCache = new TTLCache({ ttlMs: 10 * 60_000, max: 10_000 })
     this.groupCache = new TTLCache({ ttlMs: 10 * 60_000, max: 1000 })
     this.sentMessages = new TTLCache({ ttlMs: 60 * 60_000, max: 5000 })
+    this.openWaiters = new Set() // promesses en attente de la prochaine ouverture du socket
   }
 
   get connected() {
@@ -67,6 +68,37 @@ export class WhatsAppManager extends EventEmitter {
 
   hasSession() {
     return hasValidSession(this.creds)
+  }
+
+  /**
+   * Résout avec le socket dès que WhatsApp est connecté (immédiat si déjà connecté).
+   * Rejette si le bot s'arrête ou si la session est déconnectée définitivement.
+   */
+  waitForSocketOpen({ timeoutMs = 0 } = {}) {
+    if (this.connected && this.sock) return Promise.resolve(this.sock)
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null }
+      if (timeoutMs > 0) {
+        waiter.timer = setTimeout(() => {
+          this.openWaiters.delete(waiter)
+          reject(new Error('WhatsApp ne s’est pas connecté à temps.'))
+        }, timeoutMs)
+        waiter.timer.unref?.()
+      }
+      this.openWaiters.add(waiter)
+    })
+  }
+
+  #settleOpenWaiters(err = null) {
+    if (!this.openWaiters.size) return
+    const waiters = [...this.openWaiters]
+    this.openWaiters.clear()
+    for (const w of waiters) {
+      clearTimeout(w.timer)
+      if (err) w.reject(err)
+      else if (this.sock) w.resolve(this.sock)
+      else w.reject(new Error('WhatsApp non connecté'))
+    }
   }
 
   setStatus(status) {
@@ -202,6 +234,7 @@ export class WhatsAppManager extends EventEmitter {
     await this.kv.flush()
     if (gen !== this.generation) return
     this.setStatus('connected')
+    this.#settleOpenWaiters()
     this.log.info({ number: `${this.me.number.slice(0, 4)}…` }, 'WhatsApp connecté ✅')
     setTimeout(() => {
       if (gen === this.generation && this.connected) this.replacedCount = 0
@@ -231,6 +264,7 @@ export class WhatsAppManager extends EventEmitter {
     if (!this.hasSession()) {
       this.lastError = "Session WhatsApp absente ou invalide : régénère un SESSION_ID sur le site d'appairage puis mets à jour la variable SESSION_ID."
       this.setStatus('error')
+      this.#settleOpenWaiters(new Error(this.lastError))
       return
     }
 
@@ -241,6 +275,7 @@ export class WhatsAppManager extends EventEmitter {
           'Session ouverte ailleurs : une autre instance du bot utilise ce SESSION_ID (ex : en local et sur GitHub Actions en même temps). Arrête l\'autre puis redémarre ce service.'
         this.log.error(this.lastError)
         this.setStatus('replaced')
+        this.#settleOpenWaiters(new Error(this.lastError))
         return
       }
       this.#scheduleReconnect(10_000)
@@ -258,6 +293,7 @@ export class WhatsAppManager extends EventEmitter {
         this.lastError = 'Session corrompue (erreur 500 répétée). Déconnecte puis reconnecte le bot depuis le site.'
         this.log.error(this.lastError)
         this.setStatus('error')
+        this.#settleOpenWaiters(new Error(this.lastError))
         return
       }
     }
@@ -292,6 +328,7 @@ export class WhatsAppManager extends EventEmitter {
     this.lastError = message
     this.kv.flush()
     this.setStatus('logged_out')
+    this.#settleOpenWaiters(new Error(message))
     this.emit('logged-out', message)
     this.log.warn(message)
   }
@@ -321,6 +358,7 @@ export class WhatsAppManager extends EventEmitter {
     this.reconnectTimer = null
     this.generation++
     this.#closeSocket()
+    this.#settleOpenWaiters(new Error('Bot arrêté.'))
   }
 
   async send(jid, content, options = {}) {

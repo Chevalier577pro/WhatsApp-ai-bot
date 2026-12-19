@@ -2,7 +2,7 @@
  * Point d'entrée unique vers Baileys, avec des solutions de repli si une
  * version exporte les fonctions différemment (ESM / CommonJS).
  */
-import * as B from '@whiskeysockets/baileys'
+import * as B from 'baileys'
 
 const lib = B.default && typeof B.default === 'object' ? { ...B.default, ...B } : { ...B }
 
