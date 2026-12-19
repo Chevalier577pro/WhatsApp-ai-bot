@@ -27,7 +27,7 @@ import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
-import { formatCallDuration, parseCallNumber, VoipMedia } from '../src/voice/service.js'
+import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
 import { extractTarGz, WHISPER_MODELS, normalizeWhisperSize } from '../src/voice/tools.js'
 
 const silent = { info() {}, warn() {}, error() {}, debug() {}, trace() {}, fatal() {}, child: () => silent }
@@ -551,6 +551,115 @@ await test('Session d’appel : l’audio entrant en tranches de 20 ms est bien 
   await sleep(10)
 })
 
+await test('Transcription d’appel : format lisible (interlocuteur / IA) et limite', () => {
+  const txt = formatCallTranscript({
+    peerName: 'Bob',
+    transcript: [
+      { role: 'assistant', text: 'Allô ?' },
+      { role: 'user', text: ' Bonjour\nça va ? ' },
+      { role: 'assistant', text: 'Oui.' },
+    ],
+  })
+  assert.equal(txt, '📝 *Transcription de l’appel*\n🤖 IA : Allô ?\n👤 Bob : Bonjour ça va ?\n🤖 IA : Oui.')
+  assert.equal(formatCallTranscript({ peerName: 'Bob', transcript: [] }), '')
+  assert.equal(formatCallTranscript({ transcript: [{ role: 'user', text: '   ' }] }), '')
+  assert.equal(formatCallTranscript({ peerName: 'Bob', transcript: [{ role: 'user', text: 'salut' }] }), '📝 *Transcription de l’appel*\n👤 Bob : salut')
+  const cut = formatCallTranscript({ peerName: 'Bob', transcript: [{ role: 'user', text: 'a'.repeat(300) }], limit: 60 })
+  assert.match(cut, /transcription coupée/)
+  assert.ok(cut.length < 200)
+})
+
+await test('Appels : transcription complète envoyée dans « Moi », activée par défaut et désactivable', async () => {
+  const kv = await newKv('calls-report')
+  const settings = new Settings(kv)
+  assert.equal(settings.get('callTranscript'), true, 'transcription activée par défaut')
+  const selfJid = '33600000000@s.whatsapp.net'
+  const target = '33612345678@s.whatsapp.net'
+  const sent = []
+  const wa = {
+    me: { name: 'Alex' },
+    selfJid: () => selfJid,
+    send: async (jid, content) => sent.push({ jid, ...content }),
+  }
+  // Faux client IA : réponse d'accueil puis réponse à la phrase de l'interlocuteur (en flux)
+  const client = {
+    chat: async ({ messages, onDelta }) => {
+      const last = messages.at(-1)?.content || ''
+      const reply = /Décroche|Dis bonjour|salutation/i.test(last) ? 'Bonjour !' : 'Oui, très bien.'
+      onDelta?.(reply)
+      return { text: reply }
+    },
+  }
+  const svc = new CallService({ wa, settings, config: { voice: {}, media: {} }, client, log: silent, bot: { label: () => 'Bob' } })
+  svc.ready = true
+  svc.voip = { CallStatus: { Ended: 'ended' } }
+  svc.prepare = async () => true
+  svc.warmup = () => {}
+  svc.tts = { synthesize: async () => Buffer.alloc(1920) }
+  svc.transcriber = { transcribe: async () => 'ça va ?' }
+  const created = []
+  svc.calls = {
+    place: async () => {
+      const call = new EventEmitter()
+      const tx = new EventEmitter()
+      tx.destroy = () => {}
+      call.id = `CALL${created.length + 1}`
+      call._tx = tx
+      call.wasm = { mediaConnected: () => true, pushPcm: () => true }
+      call.receiver = { subscribe: () => tx }
+      call.hangup = async () => {}
+      created.push(call)
+      setTimeout(() => call.emit('active'), 5)
+      return call
+    },
+  }
+  const speak = (call) => {
+    // Voix de l'interlocuteur en tranches de 20 ms (comme le moteur réel) : 420 ms de parole + 960 ms de silence
+    const pcm = Buffer.concat([Buffer.concat(Array.from({ length: 7 }, () => toneFrame())), silentFrames(16)])
+    for (let off = 0; off < pcm.length; off += 640) call._tx.emit('data', pcm.subarray(off, off + 640))
+  }
+
+  // 1er appel : transcription activée (par défaut)
+  await svc.place({ jid: target, originChat: selfJid, self: true })
+  await sleep(30)
+  assert.equal(created.length, 1)
+  speak(created[0])
+  await sleep(120)
+  created[0].emit('stateChange', { status: 'active' }, { status: 'ended' })
+  await sleep(30)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].jid, selfJid, 'message envoyé dans « Moi »')
+  const report = sent[0].text
+  assert.match(report, /Appel IA avec Bob terminé/)
+  assert.match(report, /Transcription de l’appel/)
+  assert.match(report, /🤖 IA : Bonjour !/, 'accueil transcrit')
+  assert.match(report, /👤 Bob : ça va \?/, 'phrase de l’interlocuteur transcrite')
+  assert.match(report, /🤖 IA : Oui, très bien\./, 'réponse de l’IA transcrite')
+  assert.doesNotMatch(report, /Dernière phrase de l’interlocuteur/, 'pas de doublon avec le résumé')
+  assert.ok(report.length < 4000)
+
+  // 2e appel : transcription désactivée -> résumé seul (avec l'extrait de la dernière phrase)
+  settings.set('callTranscript', false)
+  await svc.place({ jid: target, originChat: selfJid, self: true })
+  await sleep(30)
+  speak(created[1])
+  await sleep(120)
+  created[1].emit('stateChange', { status: 'active' }, { status: 'ended' })
+  await sleep(30)
+  assert.equal(sent.length, 2)
+  const plain = sent[1].text
+  assert.match(plain, /Appel IA avec Bob terminé/)
+  assert.doesNotMatch(plain, /Transcription de l’appel/)
+  assert.doesNotMatch(plain, /🤖 IA :/)
+  assert.match(plain, /Dernière phrase de l’interlocuteur : « ça va \? »/)
+  await kv.close()
+})
+
+await test('Réglages : transcription activée par défaut', () => {
+  const d = new Settings({ get: () => null, set: () => {}, kind: 'test' })
+  assert.equal(d.get('callTranscript'), true)
+})
+
 // ---------- commandes & réglages ----------
 
 class FakeWA extends EventEmitter {
@@ -653,7 +762,24 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   await up(incoming(self, '.help', { fromMe: true }))
   const help = last()
   assert.ok(help.includes('.aicall') && help.includes('.autoaicall') && help.includes('.voix'), help.slice(-300))
+  assert.ok(help.includes('.transcription'), 'la transcription des appels est documentée')
   assert.match(help, /Appels vocaux IA/)
+
+  // .transcription : activée par défaut, bascule on/off
+  assert.equal(settings.get('callTranscript'), true)
+  await up(incoming(self, '.transcription off', { fromMe: true }))
+  assert.equal(settings.get('callTranscript'), false)
+  assert.match(last(), /désactivée/)
+  await up(incoming(self, '.transcription', { fromMe: true }))
+  assert.equal(settings.get('callTranscript'), true)
+  assert.match(last(), /activée/)
+  await up(incoming(self, '.transcription oui', { fromMe: true }))
+  assert.equal(settings.get('callTranscript'), true)
+  await up(incoming(self, '.transcription peut-etre', { fromMe: true }))
+  assert.match(last(), /on\* ou \*off/)
+  await up(incoming(self, '.help transcription', { fromMe: true }))
+  assert.match(last(), /\.transcription\* \[on\/off\]/)
+  assert.match(last(), /désactivable avec \.transcription off/)
 
   // .voix : liste puis choix par numéro et par nom
   await up(incoming(self, '.voix', { fromMe: true }))
@@ -744,6 +870,7 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   // .reglages et .statut mentionnent les appels et la voix
   await up(incoming(self, '.reglages', { fromMe: true }))
   assert.match(last(), /Voix de l'IA au téléphone/)
+  assert.match(last(), /Transcription des appels dans « Moi » : oui/)
   await up(incoming(self, '.statut', { fromMe: true }))
   assert.match(last(), /Appels vocaux IA : prêts/)
 

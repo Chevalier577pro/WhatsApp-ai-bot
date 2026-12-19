@@ -42,6 +42,7 @@ export const DEFAULT_SETTINGS = () => ({
   callLanguage: config.voice?.language || 'auto', // langue parlée pendant les appels
   callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
   callBargeIn: true, // on peut couper la parole à l'IA pendant qu'elle parle
+  callTranscript: true, // envoie dans « Moi » la transcription complète de chaque appel IA (question + réponse)
 })
 
 export const PUBLIC_AI_HARD_MAX = 60

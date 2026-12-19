@@ -199,6 +199,20 @@ export function createCommands(bot) {
     return say(`🗣️ Voix de l'IA au téléphone : ${v.emoji} *${v.label}* ✅\n_Utilisée aux prochains appels (voix Piper française, gratuite et hors ligne)._`)
   }
 
+  /** .transcription [on/off] : envoie dans « Moi » ce que l'interlocuteur a dit et ce que l'IA a répondu à chaque appel. */
+  async function callTranscriptCmd({ arg, say }) {
+    const a = String(arg || '').trim()
+    const v = parseSwitch(a)
+    if (v === null && a) return say('❌ Réponds par *on* ou *off*.')
+    const next = v === null ? !settings.get('callTranscript') : v
+    settings.set('callTranscript', next)
+    return say(
+      next
+        ? `📝 Transcription des appels : *activée ✅*\nÀ la fin de chaque appel IA (reçu ou passé), je t'envoie dans « Moi » ce que l'interlocuteur a dit et ce que l'IA a répondu, avec le résumé.\n_*${P}transcription off* pour désactiver._`
+        : `📝 Transcription des appels : *désactivée ⛔*\nSeul le court résumé des appels est envoyé dans « Moi ».\n_*${P}transcription on* pour réactiver._`,
+    )
+  }
+
   /** .aicall [numéro|nom|stop|statut] : passe un vrai appel WhatsApp et l'IA parle à la voix. */
   async function aiCall({ t, arg, say }) {
     const a = String(arg || '').trim()
@@ -853,6 +867,7 @@ export function createCommands(bot) {
         `- IA de compréhension (audio / vidéo / image) : ${s.visionModel}`,
         `- Voix de l'IA au téléphone : ${voicePreset(s.voice).emoji} ${voicePreset(s.voice).label} (${P}voix pour changer)`,
         `- Appels IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'} • ${P}autoaicall dans une discussion, ${P}aicall pour appeler`,
+        `- Transcription des appels dans « Moi » : ${s.callTranscript ? 'oui' : 'non'} (${P}transcription)`,
         `- Préfixe des commandes : ${P}`,
       ].join('\n'),
     )
@@ -904,7 +919,7 @@ export function createCommands(bot) {
       args: '[on/off]',
       short: "l'IA répond à tes appels entrants ici",
       detail:
-        "Vrai appel WhatsApp (pas de lien) : quand ce contact t'appelle, l'IA décroche à ta place et parle avec la voix choisie (Piper, gratuite). À activer dans la discussion privée du contact. Le bot doit rester en ligne pendant l'appel (max 20 min) ; ton téléphone ne sonne plus quand l'IA décroche. Le bot te résume l'appel dans « Moi ». L'interlocuteur peut couper la parole à l'IA.",
+        "Vrai appel WhatsApp (pas de lien) : quand ce contact t'appelle, l'IA décroche à ta place et parle avec la voix choisie (Piper, gratuite). À activer dans la discussion privée du contact. Le bot doit rester en ligne pendant l'appel (max 20 min) ; ton téléphone ne sonne plus quand l'IA décroche. Le bot te résume l'appel et sa transcription dans « Moi » (désactivable avec .transcription off). L'interlocuteur peut couper la parole à l'IA.",
       examples: ['autoaicall', 'autoaicall off'],
     },
     {
@@ -913,24 +928,33 @@ export function createCommands(bot) {
       args: '[numéro|nom|stop]',
       short: "appelle et l'IA parle à la voix",
       detail:
-        "L'IA appelle et parle à la voix (voix choisie avec .voix, réponse instantanée, elle comprend la conversation et se tait si on lui coupe la parole).\n• Dans une discussion avec un contact : *.aicall* tout court l'appelle.\n• Depuis « Moi » (ou partout) : *.aicall +33612345678* ou le nom d'un contact connu.\n• *.aicall statut* : appels en cours • *.aicall stop* : raccrocher.\nLa personne appelée doit décrocher sur son téléphone (max 45 s). Le tout premier appel télécharge la voix et l'écoute (1-2 min).",
+        "L'IA appelle et parle à la voix (voix choisie avec .voix, réponse instantanée, elle comprend la conversation et se tait si on lui coupe la parole).\n• Dans une discussion avec un contact : *.aicall* tout court l'appelle.\n• Depuis « Moi » (ou partout) : *.aicall +33612345678* ou le nom d'un contact connu.\n• *.aicall statut* : appels en cours • *.aicall stop* : raccrocher.\nLa personne appelée doit décrocher sur son téléphone (max 45 s). Le tout premier appel télécharge la voix et l'écoute (1-2 min). À la fin, le bot t'envoie le résumé et la transcription dans « Moi » (.transcription off pour couper).",
       examples: ['aicall', 'aicall +33612345678', 'aicall stop'],
     },
     {
       cat: 'appels',
       cmd: 'voix',
       args: '[nom]',
-      short: "voix de l'IA au téléphone (femme, alien, robot…)",
+      short: "voix de l'IA au téléphone",
       detail:
         'Choisit la voix de l\'IA au téléphone : femme, homme, femme-2, homme-2, alien, robot, chipmunk (voix aiguë), demon. Tape .voix pour voir la liste numérotée, puis .voix <numéro ou nom>. Toutes les voix sont françaises, gratuites et illimitées (synthèse Piper hors ligne).',
       examples: ['voix', 'voix 2', 'voix alien', 'voix robot'],
     },
+    {
+      cat: 'appels',
+      cmd: 'transcription',
+      args: '[on/off]',
+      short: 'transcription des appels',
+      detail:
+        "À la fin de chaque appel IA (reçu ou passé), le bot t'envoie dans « Moi » ce que l'interlocuteur a dit et ce que l'IA a répondu, en plus du résumé. Activé par défaut ; désactivable avec .transcription off.",
+      examples: ['transcription', 'transcription off', 'transcription on'],
+    },
     { cat: 'modele', cmd: 'models', args: '[page ou mot]', short: 'liste des modèles NVIDIA', detail: 'Liste des modèles NVIDIA par pages de 15, ou recherche par mot.', examples: ['models', 'models 2', 'models llama'] },
     { cat: 'modele', cmd: 'model', args: '<numéro ou nom>', short: 'choisir le modèle', detail: "Change le modèle de l'IA. Il est testé tout de suite ; s'il ne marche pas, l'ancien revient.", examples: ['model 3', 'model deepseek'] },
-    { cat: 'modele', cmd: 'vision', args: '[on/off ou modèle]', short: "l'IA comprend les images, vidéos et audios reçus", detail: "Quand on envoie une photo, un modèle de vision la décrit à l'IA, qui peut y réagir et s'en souvenir. *vision <modèle>* change ce modèle, *vision reset* remet celui par défaut.", examples: ['vision', 'vision off', 'vision llama-3.2-90b-vision'] },
+    { cat: 'modele', cmd: 'vision', args: '[on/off ou modèle]', short: 'comprend images, vidéos et audios', detail: "Quand on envoie une photo, un modèle de vision la décrit à l'IA, qui peut y réagir et s'en souvenir. *vision <modèle>* change ce modèle, *vision reset* remet celui par défaut.", examples: ['vision', 'vision off', 'vision llama-3.2-90b-vision'] },
     { cat: 'modele', cmd: 'reflexion', args: '[on/off]', short: 'réfléchir avant de répondre (plus lent)', detail: 'Les modèles compatibles réfléchissent avant de répondre : plus lent, parfois plus juste.' },
-    { cat: 'modele', cmd: 'pensee', args: '[on/off]', short: "affiche le raisonnement de l'IA en direct (message modifié puis supprimé)", detail: "Pendant que l'IA réfléchit, son raisonnement apparaît dans un message qui se modifie en temps réel ; il est supprimé dès que la réponse est envoyée. Activé par défaut (le modèle réfléchit avant chaque réponse). Jamais utilisé en .meai.", examples: ['pensee off', 'pensee on'] },
-    { cat: 'modele', cmd: 'generation', args: '[on/off]', short: "l'IA génère des images et des vidéos (Cosmos3 Nano)", detail: "Demande « génère-moi une vidéo de… » ou « dessine-moi… » : l'IA par défaut comprend, rédige le prompt, puis l'IA de génération (NVIDIA Cosmos3 Nano) envoie l'image ou la vidéo. Pour comprendre un audio / une vidéo / une image reçue, il suffit de poser la question : l'IA par défaut passe le prompt à l'IA de compréhension (Nemotron 3 Nano Omni) qui répond.", examples: ['generation off', 'generation on'] },
+    { cat: 'modele', cmd: 'pensee', args: '[on/off]', short: "raisonnement de l'IA en direct", detail: "Pendant que l'IA réfléchit, son raisonnement apparaît dans un message qui se modifie en temps réel ; il est supprimé dès que la réponse est envoyée. Activé par défaut (le modèle réfléchit avant chaque réponse). Jamais utilisé en .meai.", examples: ['pensee off', 'pensee on'] },
+    { cat: 'modele', cmd: 'generation', args: '[on/off]', short: "génère images et vidéos", detail: "Demande « génère-moi une vidéo de… » ou « dessine-moi… » : l'IA par défaut comprend, rédige le prompt, puis l'IA de génération (NVIDIA Cosmos3 Nano) envoie l'image ou la vidéo. Pour comprendre un audio / une vidéo / une image reçue, il suffit de poser la question : l'IA par défaut passe le prompt à l'IA de compréhension (Nemotron 3 Nano Omni) qui répond.", examples: ['generation off', 'generation on'] },
     { cat: 'modele', cmd: 'test', args: '[question]', short: "tester l'IA et son temps de réponse", examples: ['test', 'test Combien font 17 × 23 ?'] },
     { cat: 'perso', cmd: 'perso', args: '<texte>', short: "personnalité de l'IA", examples: ['perso sarcastique mais bienveillant', 'perso reset'] },
     { cat: 'perso', cmd: 'prompt', args: '<texte>', short: "consignes perso (qui tu es, ta façon d'écrire…)", examples: ['prompt Je suis étudiant à Lyon, tutoie tout le monde', 'prompt reset'] },
@@ -949,7 +973,7 @@ export function createCommands(bot) {
     { cat: 'reglages', cmd: 'reinit', short: 'remettre les réglages par défaut', detail: 'Les discussions actives sont conservées.' },
     { cat: 'media', cmd: 'song', args: '<titre ou lien>', short: 'musique : 1 MP3 • 2 audio WhatsApp • 3 les deux', detail: 'Envoie la miniature, puis réponds :\n*1* → MP3 (fichier, avec pochette et titre)\n*2* → audio WhatsApp (lecteur dans la discussion)\n*3* → *les 2 en même temps* (MP3 + audio WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, SoundCloud…). Tes contacts peuvent aussi l’utiliser.', examples: ['song bababoy', 'song https://youtu.be/xxxxxxxxxxx'] },
     { cat: 'media', cmd: 'video', args: '<titre ou lien>', short: 'vidéo : 1 MP4 • 2 vidéo WhatsApp • 3 les deux', detail: 'Envoie la miniature, puis réponds :\n*1* → MP4 (fichier)\n*2* → vidéo WhatsApp (lecture directe, 480p max)\n*3* → *les 2 en même temps* (MP4 + vidéo WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, Instagram…). Tes contacts peuvent aussi l’utiliser.', examples: ['video daft punk around the world', 'video https://youtu.be/xxxxxxxxxxx'] },
-    { cat: 'media', cmd: 'ytcookies', args: '[test/reset]', short: 'connecter ton compte YouTube (cookies) pour .song/.video', detail: "Si YouTube bloque le serveur (« confirme que tu n'es pas un robot »), connecte ton compte : envoie un *cookies.txt* ici avec la légende .ytcookies (exporté depuis une fenêtre privée). Les cookies sont ensuite renouvelés et sauvegardés automatiquement, testés toutes les 12 h, et tu es prévenu s'ils expirent. *test* vérifie, *reset* déconnecte.", examples: ['ytcookies', 'ytcookies test', 'ytcookies reset'] },
+    { cat: 'media', cmd: 'ytcookies', args: '[test/reset]', short: 'compte YouTube (cookies) pour .song/.video', detail: "Si YouTube bloque le serveur (« confirme que tu n'es pas un robot »), connecte ton compte : envoie un *cookies.txt* ici avec la légende .ytcookies (exporté depuis une fenêtre privée). Les cookies sont ensuite renouvelés et sauvegardés automatiquement, testés toutes les 12 h, et tu es prévenu s'ils expirent. *test* vérifie, *reset* déconnecte.", examples: ['ytcookies', 'ytcookies test', 'ytcookies reset'] },
     { cat: 'prog', cmd: 'program', args: '[numéro]', short: 'programmer un message à une heure précise', detail: "Le bot te demande le message, puis l'heure (ex : 16h30, demain 9h, dans 2h, vendredi 18h, 25/12 à 10h). Il l'envoie tout seul à l'heure dite, dans la discussion. Toi seul peux ajouter un numéro pour écrire à quelqu'un d'autre.", examples: ['program', 'program +33612345678'] },
     { cat: 'prog', cmd: 'programai', args: '[numéro]', short: "programmer une réponse de l'IA à une heure précise", detail: "Comme .program, mais tu donnes une consigne ou une demande : à l'heure dite, l'IA rédige elle-même sa réponse (ou lance une commande) et l'envoie.", examples: ['programai', 'programai +33612345678'] },
     { cat: 'prog', cmd: 'programs', short: 'voir les programmations en attente' },
@@ -1208,6 +1232,12 @@ export function createCommands(bot) {
                 'Réponds avec le *numéro* ou le *nom* de la voix.',
               ].join('\n'),
             ),
+        },
+        {
+          icon: '📝',
+          label: 'Transcription des appels dans « Moi »',
+          value: () => yes(settings.get('callTranscript')),
+          run: callTranscriptCmd,
         },
       ],
     ],
@@ -1489,6 +1519,10 @@ export function createCommands(bot) {
     appelai: aiCall,
     voix: voiceCmd,
     voice: voiceCmd,
+    transcription: callTranscriptCmd,
+    transcript: callTranscriptCmd,
+    transcripts: callTranscriptCmd,
+    transcrire: callTranscriptCmd,
     stop: stopHere,
     stopall: stopAll,
     actifs: listActive,

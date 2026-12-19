@@ -15,7 +15,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🤖 **`.ai`** : un assistant IA répond aux messages de la discussion où tu l'actives.
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
-- 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit et illimité** (voix Piper + écoute whisper.cpp hors ligne).
+- 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit et illimité** (voix Piper + écoute whisper.cpp hors ligne). À la fin de chaque appel, le bot envoie dans « Moi » le résumé **et la transcription complète** (ce que l'interlocuteur a dit + ce que l'IA a répondu), activée par défaut et désactivable avec **`.transcription off`**.
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
 - 🛰️ **IA spécialisées (nouveau)** : l'IA par défaut comprend ta demande, puis choisit qui répond.
   - Question normale → elle répond elle-même, comme d'habitude.

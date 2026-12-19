@@ -89,8 +89,9 @@ export class CallSession extends EventEmitter {
     if (this.cfg.greeting) {
       const gen = this.generation
       this.generating = true
+      let greeting = ''
       try {
-        await this.dialog.greet({
+        greeting = await this.dialog.greet({
           onSentence: (sentence) => {
             if (gen !== this.generation || this.ended) return
             this.speech.say(sentence)
@@ -100,6 +101,13 @@ export class CallSession extends EventEmitter {
         this.log?.warn?.({ err: err?.message }, 'Accueil de l’appel impossible')
       } finally {
         this.generating = false
+      }
+      // L'accueil fait partie de la transcription de l'appel (s'il n'a pas été coupé)
+      if (greeting && !this.ended && gen === this.generation) {
+        this.emit('transcript', { role: 'assistant', text: greeting })
+        try {
+          this.onTranscript?.('assistant', greeting)
+        } catch {}
       }
     }
     this.emit('ready')
@@ -238,20 +246,24 @@ export class CallSession extends EventEmitter {
     } catch {}
     this.generating = true
     let reply = ''
+    let spoken = ''
     try {
       reply = await this.dialog.respond(text, {
         onSentence: (sentence) => {
           if (this.ended || gen !== this.generation) return
+          spoken += (spoken ? ' ' : '') + sentence
           this.speech.say(sentence)
         },
       })
     } finally {
       this.generating = false
     }
-    if (reply && !this.ended && gen === this.generation) {
-      this.emit('transcript', { role: 'assistant', text: reply })
+    // Si l'interlocuteur a coupé la parole en plein milieu, on garde au moins ce qui a été dit
+    const said = (gen === this.generation ? reply : '') || spoken
+    if (said && !this.ended) {
+      this.emit('transcript', { role: 'assistant', text: said })
       try {
-        this.onTranscript?.('assistant', reply)
+        this.onTranscript?.('assistant', said)
       } catch {}
     }
   }

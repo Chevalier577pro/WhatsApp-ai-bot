@@ -59,6 +59,27 @@ export function formatCallDuration(ms) {
   return m ? `${m} min ${String(s % 60).padStart(2, '0')} s` : `${s} s`
 }
 
+/** Limite de caractères de la transcription envoyée dans « Moi » (message WhatsApp max : 65 536). */
+export const MAX_TRANSCRIPT_CHARS = 12_000
+
+/**
+ * Transcription lisible d'un appel : ce que l'interlocuteur a dit (👤) et ce que l'IA a répondu (🤖).
+ * -> '' s'il n'y a eu aucune parole.
+ */
+export function formatCallTranscript({ peerName = '', transcript = [], limit = MAX_TRANSCRIPT_CHARS } = {}) {
+  const lines = []
+  for (const t of Array.isArray(transcript) ? transcript : []) {
+    const text = String(t?.text ?? '').replace(/\s+/g, ' ').trim()
+    if (!text) continue
+    const who = t.role === 'assistant' ? '🤖 IA' : `👤 ${peerName || 'Interlocuteur'}`
+    lines.push(`${who} : ${text}`)
+  }
+  if (!lines.length) return ''
+  let body = lines.join('\n')
+  if (limit > 0 && body.length > limit) body = `${body.slice(0, limit).trimEnd()}…\n_(transcription coupée : trop longue)_`
+  return `📝 *Transcription de l’appel*\n${body}`
+}
+
 /**
  * Adaptateur entre un appel baileys-voip et CallSession :
  *  - audio entrant : le flux du receiver (tranches PCM de 20 ms) est réémis en 'pcm' ;
@@ -477,17 +498,17 @@ export class CallService extends EventEmitter {
 
     session.on('transcript', ({ role, text }) => {
       entry.transcript.push({ role, text })
-      if (entry.transcript.length > 300) entry.transcript.shift()
+      if (entry.transcript.length > 600) entry.transcript.shift()
     })
     session.on('speaking', (text) => this.emit('speaking', { id: entry.id, text }))
     session.on('error', (err) => this.log?.warn?.({ err: err?.message }, 'Erreur pendant l’appel'))
     session.on('end', ({ reason, durationMs }) => {
       this.active.delete(entry.id)
-      const summary = this.#summary(entry, reason, durationMs)
-      this.emit('end', { ...entry, reason, durationMs, summary })
+      const { summary, report } = this.#report(entry, reason, durationMs)
+      this.emit('end', { ...entry, reason, durationMs, summary, report })
       this.log?.info?.({ chat: entry.chat, direction, reason, durationMs }, 'Appel IA terminé')
       const selfJid = this.wa?.selfJid?.()
-      if (selfJid && summary) this.wa?.send?.(selfJid, { text: summary }).catch(() => {})
+      if (selfJid && report) this.wa?.send?.(selfJid, { text: report }).catch(() => {})
     })
     this.emit('start', entry)
     this.warmup()
@@ -500,15 +521,23 @@ export class CallService extends EventEmitter {
     return entry
   }
 
-  #summary(entry, reason, durationMs) {
+  #summary(entry, reason, durationMs, { excerpt = true } = {}) {
     const label = entry.peerName || this.#peerLabel(entry.chat)
     const title = entry.direction === 'outgoing' ? '📞 Appel IA' : '📞 Appel reçu (IA)'
     const end =
       reason === 'peer' ? 'interlocuteur raccroché' : reason === 'local' ? 'raccroché' : reason === 'idle' ? 'sans réponse' : reason === 'duration' ? 'durée max atteinte' : reason === 'socket' ? 'connexion coupée' : reason === 'error' ? 'erreur' : 'terminé'
     const said = entry.transcript.filter((t) => t.role === 'user').length
-    const last = [...entry.transcript].reverse().find((t) => t.role === 'user')
-    const excerpt = last ? `\nDernière phrase de l’interlocuteur : « ${String(last.text).replace(/\s+/g, ' ').slice(0, 140)} »` : ''
-    return `${title} avec ${label} terminé (${formatCallDuration(durationMs)}${said ? `, ${said} réponse${said > 1 ? 's' : ''} de l’interlocuteur` : ''}) — ${end}.${excerpt}`
+    const last = excerpt ? [...entry.transcript].reverse().find((t) => t.role === 'user') : null
+    const extra = last ? `\nDernière phrase de l’interlocuteur : « ${String(last.text).replace(/\s+/g, ' ').slice(0, 140)} »` : ''
+    return `${title} avec ${label} terminé (${formatCallDuration(durationMs)}${said ? `, ${said} réponse${said > 1 ? 's' : ''} de l’interlocuteur` : ''}) — ${end}.${extra}`
+  }
+
+  /** Message envoyé dans « Moi » à la fin de l'appel : résumé + transcription complète (si réglage activé). */
+  #report(entry, reason, durationMs) {
+    const label = entry.peerName || this.#peerLabel(entry.chat)
+    const transcript = this.settings.get('callTranscript') ? formatCallTranscript({ peerName: label, transcript: entry.transcript }) : ''
+    const summary = this.#summary(entry, reason, durationMs, { excerpt: !transcript })
+    return { summary, report: transcript ? `${summary}\n\n${transcript}` : summary }
   }
 
   /** Un résumé lisible d'un appel actif (pour .aicall statut). */
