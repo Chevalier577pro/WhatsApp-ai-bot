@@ -18,6 +18,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
 - 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit** (voix Piper + écoute gratuite Groq/Gemini, ou whisper.cpp hors ligne en dernier recours) et **sans NVIDIA pour le téléphone** : le chat reste sur NVIDIA, seuls les appels utilisent Z.ai GLM Flash / Gemini Flash-Lite / Groq Whisper (clés gratuites `ZAI_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`). À la fin de chaque appel, le bot envoie dans « Moi » le résumé **et la transcription complète** (ce que l'interlocuteur a dit + ce que l'IA a répondu), activée par défaut et désactivable avec **`.transcription off`**. Pour la réactivité (« comme ChatGPT »), l'accueil est immédiat, la fin de phrase est détectée en 0,6 s et un **modèle rapide dédié aux appels** répond en ~1 s (modifiable avec **`.modelappel`**, bascule automatique sur Gemini Flash-Lite puis sur le modèle du chat s'il est indisponible).
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
+- 🔎 **Recherche Internet (nouveau, gratuite et sans clé)** : l'IA cherche toute seule sur Internet dès qu'on lui demande une info récente ou précise (actualité, météo, score, prix, horaire, sortie, personne ou lieu peu connu…). Ça marche avec **tous les modèles, NVIDIA compris** (chat et appels vocaux). Le bot fait la recherche (DuckDuckGo, puis Bing, puis Wikipédia), lit les extraits des pages et redonne les résultats au modèle qui rédige la réponse — les balises `<web>…</web>` ne sont jamais envoyées ni lues à voix haute. **`.web on/off`** active ou coupe (activé par défaut, aussi dans le menu n° 22) ; **`.web <question>`** cherche tout de suite et répond avec les sources.
 - 🛰️ **IA spécialisées (nouveau)** : l'IA par défaut comprend ta demande, puis choisit qui répond.
   - Question normale → elle répond elle-même, comme d'habitude.
   - Tu envoies une **vidéo / un vocal / une image** et tu demandes de la comprendre → l'IA par défaut rédige le prompt et le confie à l'**IA de compréhension** (Nemotron 3 Nano Omni) : c'est elle qui te répond.
@@ -134,7 +135,7 @@ Le plus simple : envoie **`.menu`** dans ta discussion « Moi » (ou dans n'impo
 | | **🔧 Outils** |
 | 20 | 🧹 Effacer la mémoire ici |
 | 21 | 📊 Statut & SESSION_ID |
-| 22 | 🌐 Contacts & fichiers (.ai public, .program public, lecture des fichiers) |
+| 22 | 🌐 Contacts, fichiers & recherche (.ai public, .program public, lecture des fichiers, recherche Internet) |
 |    | **🛰️ IA spécialisées** |
 | 23 | 💭 Raisonnement en direct (on/off) |
 | 24 | 🎬 Génération image / vidéo (on/off) |
@@ -159,6 +160,7 @@ Pour le modèle : un **numéro** pour choisir, **+** pour la page suivante, ou u
 | `.stop` · `.stopall` | Coupe l'IA ici · partout (raccroche aussi les appels IA) |
 | `.actifs` | Discussions où l'IA est active |
 | `.ask <question>` | L'IA répond directement dans la discussion |
+| `.web [on/off]` · `.web <question>` | Recherche Internet gratuite et sans clé, avec tous les modèles (NVIDIA compris) et pendant les appels : activer/couper (activé par défaut) · chercher tout de suite et répondre avec les sources |
 | `.test [question]` | Teste l'IA (réponse en privé) |
 | `.reset` · `.reset tout` | Efface la mémoire de la discussion · de toutes |
 | `.models [page ou mot]` | Liste des modèles NVIDIA |

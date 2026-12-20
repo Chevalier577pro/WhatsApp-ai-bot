@@ -14,7 +14,8 @@ import { normalizePhone, jidToNumber, maskNumber } from '../src/utils/phone.js'
 import { extractContent, targetsMe, canonicalChat, isGroupJid } from '../src/bot/message.js'
 import { Memory } from '../src/bot/memory.js'
 import { cleanOutput, NvidiaClient } from '../src/ai/nvidia.js'
-import { AIEngine, cleanReply } from '../src/ai/engine.js'
+import { AIEngine, buildSystemPrompt, cleanReply } from '../src/ai/engine.js'
+import { formatSearchResults, htmlToText, isSafeHttpUrl, parseBing, parseDdgHtml, parseSearchQuery, scanSearchIntent, stripSearchTags, webSearch, buildSearchRule } from '../src/ai/websearch.js'
 import { Bot } from '../src/bot/handler.js'
 import { parseSwitch, formatDuration } from '../src/bot/commands.js'
 import {
@@ -1283,6 +1284,132 @@ await test('Bot : .song et .video accessibles à tout le monde, pas seulement au
   assert.equal(bot.getPending(aliceKey), null)
   assert.equal(bot.getPending(bobKey)?.step, 'song', 'le choix de Bob reste intact')
 
+  await kv.close()
+})
+
+await test('Recherche Internet : balises <web>, requête, nettoyage et adresses sûres', () => {
+  assert.equal(parseSearchQuery('<web>météo Paris demain</web>'), 'météo Paris demain')
+  assert.equal(parseSearchQuery('Je cherche : <WEB> score France Espagne </WEB>'), 'score France Espagne')
+  assert.equal(parseSearchQuery('recherche: météo Paris'), '', 'une balise est obligatoire')
+  assert.equal(parseSearchQuery('<web>a</web>'), '', 'requête trop courte')
+  assert.equal(stripSearchTags('Salut <web>x</web> ça va ?'), 'Salut ça va ?')
+  assert.equal(stripSearchTags('Rien à voir'), 'Rien à voir')
+  assert.deepEqual(scanSearchIntent('Bonjour, comment ça va ?'), { state: 'none' })
+  assert.deepEqual(scanSearchIntent('Attends, je cherche. <web>météo Paris</web>'), { state: 'query', query: 'météo Paris' })
+  assert.deepEqual(scanSearchIntent('Attends, je cherche. <web>météo Par'), { state: 'wait' })
+  assert.deepEqual(scanSearchIntent('<we'), { state: 'wait' })
+  assert.deepEqual(scanSearchIntent('Le prix est < 5 euros'), { state: 'none' })
+  assert.match(buildSearchRule(), /<web>/)
+  assert.match(buildSearchRule({ voice: true }), /une ou deux phrases/)
+
+  assert.equal(isSafeHttpUrl('https://exemple.fr/article'), true)
+  assert.equal(isSafeHttpUrl('http://127.0.0.1:3000/'), false)
+  assert.equal(isSafeHttpUrl('http://localhost/x'), false)
+  assert.equal(isSafeHttpUrl('http://169.254.169.254/latest/meta-data'), false)
+  assert.equal(isSafeHttpUrl('http://192.168.1.10/'), false)
+  assert.equal(isSafeHttpUrl('http://10.0.0.5/'), false)
+  assert.equal(isSafeHttpUrl('file:///etc/passwd'), false)
+  assert.equal(isSafeHttpUrl('pas une url'), false)
+  assert.equal(htmlToText('<html><body><script>alert(1)</script><article><p>Bonjour&nbsp;!</p><p>Deuxième ligne.</p></article></body></html>'), 'Bonjour !\nDeuxième ligne.')
+})
+
+await test('Recherche Internet : DuckDuckGo, Bing, Wikipédia et extrait de la page', async () => {
+  const ddg = `
+    <div class="result results_links web-result">
+      <h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.meteo.fr%2Fparis&amp;rut=abc">M&eacute;t&eacute;o Paris &amp; Ile-de-France</a></h2>
+      <a class="result__snippet" href="#">Demain&nbsp;: <b>soleil</b>, 24&nbsp;&deg;C.</a>
+    </div>`
+  const parsed = parseDdgHtml(ddg)
+  assert.deepEqual(parsed, [{ title: 'Météo Paris & Ile-de-France', url: 'https://www.meteo.fr/paris', snippet: 'Demain : soleil, 24 °C.' }])
+  assert.equal(parseDdgHtml('<div>rien</div>').length, 0)
+
+  const bing = parseBing('<li class="b_algo"><h2><a href="https://www.lequipe.fr/score">France Espagne : le r&eacute;sultat</a></h2><p>Les Bleus s\'imposent 2-1.</p></li>')
+  assert.equal(bing[0].title, 'France Espagne : le résultat')
+  assert.equal(bing[0].url, 'https://www.lequipe.fr/score')
+
+  const fetchImpl = async (url) => {
+    const u = String(url)
+    if (u.includes('html.duckduckgo.com')) return new Response(ddg, { headers: { 'content-type': 'text/html' } })
+    if (u.includes('meteo.fr')) {
+      return new Response('<html><body><article><p>Demain, grand soleil sur Paris avec 24 degrés l\'après-midi et un vent faible.</p><p>Le ciel restera dégagé jusqu\'en soirée, avec une température minimale de 15 degrés au lever du jour.</p></article></body></html>', {
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      })
+    }
+    return new Response('nope', { status: 404 })
+  }
+  const found = await webSearch('météo Paris', { fetchImpl, pages: 1 })
+  assert.equal(found.provider, 'duckduckgo')
+  assert.equal(found.results[0].url, 'https://www.meteo.fr/paris')
+  assert.match(found.results[0].extract, /grand soleil/)
+  const formatted = formatSearchResults(found)
+  assert.match(formatted, /Résultats de recherche Internet pour « météo Paris »/)
+  assert.match(formatted, /https:\/\/www\.meteo\.fr\/paris/)
+  assert.match(formatted, /Soleil|soleil/)
+  await assert.rejects(() => webSearch('test', { fetchImpl: async () => new Response('non', { status: 500 }) }), /Recherche Internet impossible/)
+
+  // Wikipédia en secours quand les moteurs ne répondent pas
+  const wikiOnly = async (url) => {
+    if (String(url).includes('wikipedia.org')) {
+      return new Response(JSON.stringify({ query: { search: [{ title: 'Paris', snippet: 'Capitale de la <span class="searchmatch">France</span>' }] } }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response('non', { status: 503 })
+  }
+  const wiki = await webSearch('Paris', { fetchImpl: wikiOnly, pages: 0 })
+  assert.equal(wiki.provider, 'wikipedia')
+  assert.equal(wiki.results[0].title, 'Paris')
+  assert.equal(wiki.results[0].url, 'https://fr.wikipedia.org/wiki/Paris')
+})
+
+await test('Moteur IA : recherche Internet avec n’importe quel modèle, désactivable', async () => {
+  const kv = await newKv('engine-web')
+  const settings = new Settings(kv)
+  const calls = []
+  const answers = ['<web>météo Paris demain</web>', 'Demain, grand soleil à Paris avec 24 °C.']
+  const client = {
+    chat: async (args) => {
+      calls.push(args)
+      return { text: answers[Math.min(calls.length - 1, answers.length - 1)], model: 'nvidia/test' }
+    },
+  }
+  const queries = []
+  const engine = new AIEngine({
+    client,
+    settings,
+    timeZone: 'Europe/Paris',
+    search: async (query) => {
+      queries.push(query)
+      return { query, provider: 'test', results: [{ title: 'Météo Paris', url: 'https://exemple.fr/meteo', snippet: 'Soleil et 24 °C', extract: 'Demain, grand soleil.' }] }
+    },
+  })
+  const history = [{ r: 'them', t: 'Quel temps demain à Paris ?', ts: 1, n: 'Bob' }]
+  const res = await engine.reply({ mode: 'ai', history, chat: { isGroup: false, name: 'Bob' }, ownerName: 'Alex' })
+  assert.deepEqual(queries, ['météo Paris demain'], 'le bot cherche lui-même, sans outil côté modèle')
+  assert.equal(calls.length, 2)
+  assert.match(calls[0].messages[0].content, /Recherche Internet/)
+  assert.match(calls[0].messages[0].content, /<web>/)
+  const last = calls[1].messages.at(-1)
+  assert.equal(last.role, 'user')
+  assert.match(last.content, /Résultats de recherche Internet/)
+  assert.match(last.content, /Soleil et 24/)
+  assert.equal(res.text, 'Demain, grand soleil à Paris avec 24 °C.', 'la balise ne part jamais dans la réponse')
+  assert.doesNotMatch(res.text, /<web>/)
+
+  // Désactivée : aucune consigne, aucune requête, et la balise est quand même retirée
+  settings.set('web', false)
+  calls.length = 0
+  queries.length = 0
+  answers.splice(0, answers.length, '<web>météo Paris</web>', 'Je ne peux pas chercher.')
+  const off = await engine.reply({ mode: 'ai', history, chat: { isGroup: false, name: 'Bob' }, ownerName: 'Alex' })
+  assert.equal(queries.length, 0)
+  assert.doesNotMatch(calls[0].messages[0].content, /<web>/)
+  assert.doesNotMatch(off.text, /<web>/)
+
+  // .meai : l'IA parle à ta place, pas de recherche dans le prompt
+  settings.set('web', true)
+  const prompt = buildSystemPrompt({ mode: 'meai', settings: settings.all(), chat: { isGroup: false }, ownerName: 'Alex', timeZone: 'Europe/Paris', now: new Date(), web: true })
+  assert.doesNotMatch(prompt, /Recherche Internet/)
   await kv.close()
 })
 

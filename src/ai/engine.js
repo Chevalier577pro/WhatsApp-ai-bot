@@ -8,6 +8,7 @@ import { claimsFile, extractFiles, fileFromMemory, LEGACY_MEMO, stripFakeFiles }
 import { buildActionsRule, hasActions, parseActions } from './actions.js'
 import { formatLocalIso } from '../utils/when.js'
 import { buildSpecialistsRule, hasSpecialists, parseSpecialists } from './specialists.js'
+import { buildSearchRule, formatSearchResults, MAX_SEARCHES, parseSearchQuery, stripSearchTags, webSearch } from './websearch.js'
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -35,7 +36,7 @@ function formatDate(timeZone, now = new Date()) {
   }
 }
 
-export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false, tools = null, task = null, specialists = null }) {
+export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged = false, tools = null, task = null, specialists = null, web = false }) {
   const owner = ownerName || 'le propriétaire du compte'
   const tag = ownerName || 'Propriétaire' // nom utilisé entre crochets dans l'historique
   const where = chat?.isGroup
@@ -84,6 +85,8 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
   )
   L.push('Réponds dans la langue de ton interlocuteur.')
   L.push(MEDIA_RULE)
+  // Recherche Internet (gratuite, côté bot) : jamais en .meai (l'IA parle à ta place)
+  if (mode !== 'meai' && web) L.push(buildSearchRule())
   // .meai parle à ta place : pas de fichiers envoyés en ton nom
   if (mode !== 'meai') L.push(FILES_RULE)
   if (mode !== 'meai' && tools) L.push(buildActionsRule({ tools, owner, timeZone, now: now || new Date() }))
@@ -102,7 +105,7 @@ export function buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, n
 }
 
 /** Historique mémoire -> messages au format OpenAI (rôles alternés, fusionnés si besoin). */
-export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now, tools = null, task = null, specialists = null }) {
+export function buildMessages({ mode, settings, history, chat, ownerName, timeZone, now, tools = null, task = null, specialists = null, web = false }) {
   const owner = ownerName || 'Propriétaire'
   const asOwner = mode === 'meai' // l'IA joue ton rôle
   // Une réponse .meai est envoyée « comme toi » ; une réponse .ai / .aai vient de l'assistant
@@ -149,7 +152,7 @@ export function buildMessages({ mode, settings, history, chat, ownerName, timeZo
     else out.push({ role: 'user', content: go })
   }
   while (out.length && out[0].role !== 'user') out.shift()
-  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem, tools, task, specialists })
+  const system = buildSystemPrompt({ mode, settings, chat, ownerName, timeZone, now, tagged: tagThem, tools, task, specialists, web })
   return [{ role: 'system', content: system }, ...out]
 }
 
@@ -191,9 +194,11 @@ function finish(res, names) {
   const acts = parseActions(text)
   // Balises des IA spécialisées (<understand>, <generate>) : retirées du texte, exécutées par le bot
   const spec = parseSpecialists(acts.text)
+  // Balises de recherche Internet (<web>…</web>) : jamais envoyées ni lues, même si la recherche est désactivée
+  const clean = stripSearchTags(spec.text)
   return {
     ...res,
-    text: cleanReply(spec.text, names),
+    text: cleanReply(clean, names),
     files,
     cmds: acts.cmds,
     schedules: acts.schedules,
@@ -203,12 +208,18 @@ function finish(res, names) {
   }
 }
 
+/** Réponse automatique envoyée au modèle après une recherche Internet (pour qu'il rédige la vraie réponse). */
+const SEARCH_ANSWER_NUDGE =
+  "[Message automatique] Voici les résultats de ta recherche Internet. Réponds maintenant directement à la personne en t'appuyant sur ces informations (cite la source — nom du site ou lien — si c'est utile). Ne mentionne jamais la balise de recherche."
+
 export class AIEngine {
-  constructor({ client, settings, timeZone = 'Europe/Paris', generator = null }) {
+  constructor({ client, settings, timeZone = 'Europe/Paris', generator = null, search = null, searchOptions = {} }) {
     this.client = client
     this.generator = generator // IA de génération (Cosmos), facultative
     this.settings = settings
     this.timeZone = timeZone
+    this.search = search || webSearch // recherche Internet (gratuite, sans clé) ; remplaçable dans les tests
+    this.searchOptions = searchOptions
   }
 
   #withReasoningFlag(model, messages, reasoning) {
@@ -223,10 +234,40 @@ export class AIEngine {
    * Appel du modèle + extraction des fichiers. Si la réponse annonce un fichier sans l'écrire,
    * on redemande une fois ; sinon les faux « 📎 fichier envoyé » sont retirés.
    */
-  async #complete({ model, messages, s, names, files = true, onThinking = null }) {
+  async #complete({ model, messages, s, names, files = true, onThinking = null, web = false }) {
     // Raisonnement en direct : le modèle doit réfléchir pour qu'il y ait quelque chose à afficher
     const opts = { model, temperature: s.temperature, maxTokens: s.maxTokens, reasoning: s.reasoning || !!onThinking }
-    const first = await this.client.chat({ ...opts, messages, onThinking })
+    const chat = (msgs, extra = {}) => this.client.chat({ ...opts, ...extra, messages: msgs })
+    let raw = (await chat(messages, { onThinking })).text
+    // Recherche Internet demandée par le modèle (<web>…</web>) : le bot cherche, puis le modèle répond
+    if (web) {
+      let convo = messages
+      for (let round = 0; round < MAX_SEARCHES; round++) {
+        const query = parseSearchQuery(raw)
+        if (!query) break
+        let found = null
+        let error = ''
+        try {
+          found = await this.search(query, { limit: 5, pages: 2, ...this.searchOptions })
+        } catch (err) {
+          error = err?.message || String(err)
+        }
+        const results = found?.results?.length
+          ? formatSearchResults(found)
+          : `[Recherche Internet pour « ${query} » : aucun résultat${error ? ` (${error})` : ''}. Réponds sans rien inventer, en disant simplement que tu n'as pas trouvé.]`
+        const left = MAX_SEARCHES - round - 1
+        const ask = found?.results?.length
+          ? `${results}\n\n${SEARCH_ANSWER_NUDGE}${left > 0 ? ` (Tu peux encore faire ${left} recherche si c'est indispensable, avec <web>…</web>.)` : ''}`
+          : results
+        convo = [
+          ...convo,
+          { role: 'assistant', content: stripSearchTags(raw) || `Je cherche : ${query}` },
+          { role: 'user', content: ask },
+        ]
+        raw = (await chat(convo)).text
+      }
+    }
+    const first = { text: raw }
     let res = finish(first, names)
     if (files && !res.files.length && claimsFile(first.text)) {
       try {
@@ -247,6 +288,7 @@ export class AIEngine {
     const s = this.settings.all()
     const live = mode === 'meai' ? null : onThinking
     const reasoning = s.reasoning || !!live
+    const web = mode !== 'meai' && s.web !== false // recherche Internet (gratuite, côté bot)
     const messages = this.#withReasoningFlag(
       s.model,
       buildMessages({
@@ -259,10 +301,11 @@ export class AIEngine {
         now: new Date(),
         tools: mode === 'meai' ? null : tools,
         specialists: mode === 'meai' ? null : specialists,
+        web,
       }),
       reasoning,
     )
-    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], files: mode !== 'meai', onThinking: live })
+    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], files: mode !== 'meai', onThinking: live, web })
   }
 
   /**
@@ -316,17 +359,19 @@ export class AIEngine {
   async task({ instruction, history = [], chat, ownerName, tools = null, requester = '' }) {
     const s = this.settings.all()
     const recent = history.slice(-30)
+    const web = s.web !== false
     const messages = this.#withReasoningFlag(
       s.model,
-      buildMessages({ mode: 'ai', settings: s, history: recent, chat, ownerName, timeZone: this.timeZone, now: new Date(), tools, task: { instruction, requester } }),
+      buildMessages({ mode: 'ai', settings: s, history: recent, chat, ownerName, timeZone: this.timeZone, now: new Date(), tools, task: { instruction, requester }, web }),
       s.reasoning,
     )
-    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName] })
+    return this.#complete({ model: s.model, messages, s, names: [s.botName, ownerName], web })
   }
 
   /** Question directe à l'IA (commande .ask / .test). */
   async ask(question, { ownerName, model } = {}) {
     const s = this.settings.all()
+    const web = s.web !== false
     const system = [
       `Tu es ${s.botName}, l'assistant IA personnel de ${ownerName || 'ton propriétaire'} sur WhatsApp.`,
       `Personnalité : ${s.personality}.`,
@@ -334,6 +379,7 @@ export class AIEngine {
       'Réponds de façon claire et concise, avec la mise en forme WhatsApp (*gras*, _italique_, listes avec « - »).',
       'Réponds dans la langue de la question.',
       FILES_RULE,
+      web ? buildSearchRule() : '',
       s.customPrompt ? `Consignes supplémentaires : ${s.customPrompt}` : '',
     ]
       .filter(Boolean)
@@ -347,7 +393,7 @@ export class AIEngine {
       ],
       s.reasoning,
     )
-    return this.#complete({ model: useModel, messages, s, names: [s.botName] })
+    return this.#complete({ model: useModel, messages, s, names: [s.botName], web })
   }
 
   /** L'IA « regarde » une image : le modèle de vision la décrit, la description rejoint la mémoire. */

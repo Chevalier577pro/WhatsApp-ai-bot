@@ -40,6 +40,7 @@ export const DEFAULT_SETTINGS = () => ({
   liveThinking: true, // raisonnement affiché en direct (message modifié en temps réel, puis supprimé quand la réponse arrive)
   generation: true, // l'IA peut générer des images et des vidéos (IA de génération)
   docs: true, // l'IA lit les fichiers reçus (PDF, Word, texte, .md, .env…)
+  web: true, // l'IA peut chercher sur Internet (gratuit, sans clé, avec tous les modèles)
   publicAi: false, // un contact peut écrire .ai pour activer l'IA quelques minutes (max 1 h) dans sa discussion
   publicAiMax: 60, // durée maximale de cette activation, en minutes (jamais plus de 60)
   publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion

@@ -4,6 +4,7 @@ import { WHEN_HELP, parseDurationMinutes, parseWhen } from '../utils/when.js'
 import { isGroupJid, isPnJid, normalizeJid } from './message.js'
 import { formatCallDuration } from '../voice/service.js'
 import { normalizeVoice, voiceKey, voiceList, voicePreset } from '../voice/voices.js'
+import { formatSearchResults, webSearch } from '../ai/websearch.js'
 
 /** Une commande « publique » renvoie PASS quand elle ne doit rien faire : le message est alors traité normalement (par l'IA). */
 export const PASS = Symbol('pass')
@@ -594,6 +595,12 @@ export function createCommands(bot) {
     on: "L'IA lit les fichiers reçus (PDF, Word, Excel, texte, .md, .env, archives…) avant de répondre.",
     off: 'Les fichiers reçus restent de simples « [document] » pour l’IA.',
   })
+  const webSwitch = switchSetting('web', {
+    emoji: '🔎',
+    label: 'Recherche Internet',
+    on: "L'IA peut chercher sur Internet (gratuit, sans clé, avec tous les modèles : NVIDIA, Z.ai, Gemini, Groq…) quand on lui demande une info récente ou précise : actualité, météo, score, prix, horaire, sortie… Ça marche aussi pendant les appels.",
+    off: "L'IA répond sans chercher sur Internet (elle ne peut plus vérifier les infos récentes).",
+  })
   const progPublic = switchSetting('publicProgram', {
     emoji: '⏰',
     label: `${P}program / ${P}programai pour tes contacts`,
@@ -813,6 +820,45 @@ export function createCommands(bot) {
     }
   }
 
+  /**
+   * .web [on/off] ou .web <question> : active/coupe la recherche Internet gratuite, ou cherche
+   * tout de suite sur Internet puis fait répondre l'IA avec les résultats (tous les modèles, NVIDIA compris).
+   */
+  async function webCmd({ t, arg, say, sayHere, ctx }) {
+    const a = String(arg || '').trim()
+    const sw = parseSwitch(a)
+    if (!a) {
+      const on = !!settings.get('web')
+      return say(
+        `🔎 *Recherche Internet : ${on ? 'activée ✅' : 'désactivée ⛔'}*\n` +
+          "L'IA cherche toute seule sur Internet (gratuit, sans clé, avec tous les modèles — chat et appels) dès qu'on lui demande une info récente ou précise.\n" +
+          `👉 *${P}web on/off* pour activer ou couper • *${P}web <question>* pour chercher tout de suite`,
+      )
+    }
+    if (sw !== null || /^(on|off|oui|non)$/i.test(a)) return webSwitch({ arg: a, say })
+    await wa.presence(t.chat, 'composing')
+    const gear = await bot.react(ctx, '🔎')
+    try {
+      await (sayHere || say)(`🔎 Je cherche « ${a.slice(0, 120)} »…`)
+      let found
+      try {
+        found = await (ai.search || webSearch)(a, { limit: 5, pages: 2, log: bot.log })
+      } catch (err) {
+        return await (sayHere || say)(`❌ ${err?.message || 'Recherche Internet impossible.'}`)
+      }
+      const sources = found.results.slice(0, 4).map((r, i) => `${i + 1}. ${r.title}${r.url ? `\n${r.url}` : ''}`).join('\n')
+      const prompt =
+        `Question : ${a}\n\n` +
+        `${formatSearchResults(found)}\n\n` +
+        "Réponds à la question en t'appuyant sur ces résultats de recherche Internet, de façon claire et concise (mise en forme WhatsApp). Termine par « Sources : » avec les liens utiles (1 à 3). N'invente rien qui ne soit pas dans les résultats."
+      const r = await ai.ask(prompt, { ownerName: bot.ownerName() })
+      return await (sayHere || say)(`${r.text}\n\n_🔎 Recherche Internet (${found.provider})_`, r.files)
+    } finally {
+      if (gear) await bot.react(ctx, '')
+      await wa.presence(t.chat, 'paused')
+    }
+  }
+
   /** .vision : l'IA regarde les images reçues (description par un modèle de vision). */
   async function vision({ arg, say }) {
     const a = String(arg || '').trim()
@@ -890,6 +936,7 @@ export function createCommands(bot) {
         `- Personnalité : ${s.personality}`,
         `- Consignes perso : ${s.customPrompt ? (s.customPrompt.length > 200 ? `${s.customPrompt.slice(0, 200)}… (${s.customPrompt.length} caractères)` : s.customPrompt) : '_aucune_'}`,
         `- Lecture des fichiers : ${s.docs ? 'oui' : 'non'}`,
+        `- Recherche Internet : ${s.web !== false ? 'oui (gratuite, tous les modèles, chat et appels)' : 'non'}`,
         `- Contacts : .ai ${s.publicAi ? `oui (max ${durationText(Math.min(PUBLIC_AI_HARD_MAX, s.publicAiMax || 60))})` : 'non'} • .program ${s.publicProgram ? 'oui' : 'non'}`,
         `- Température : ${s.temperature}`,
         `- Longueur max : ${tokensText(s.maxTokens)}`,
@@ -950,6 +997,7 @@ export function createCommands(bot) {
     { cat: 'ia', cmd: 'stopall', short: "coupe l'IA partout", detail: "Désactive l'IA dans toutes les discussions (et raccroche tous les appels IA)." },
     { cat: 'ia', cmd: 'actifs', short: "discussions où l'IA est active" },
     { cat: 'ia', cmd: 'ask', args: '<question>', short: 'question directe, réponse dans la discussion', detail: "L'IA répond à ta question directement dans cette discussion (visible par tous). Elle peut aussi envoyer un fichier.", examples: ['ask résume la Révolution française', 'ask fais-moi un CV en page html'] },
+    { cat: 'ia', cmd: 'web', args: '[question]', short: 'recherche Internet gratuite', detail: "L'IA cherche sur Internet (gratuit, sans clé) pour les infos récentes : actualité, météo, score, prix, horaire… Avec tous les modèles (NVIDIA compris) et pendant les appels. *web on/off* active ou coupe, *web <question>* cherche tout de suite avec les sources.", examples: ['web météo Paris demain', 'web off'] },
     { cat: 'ia', cmd: 'reset', args: '[tout]', short: 'efface la mémoire de cette discussion', detail: "L'IA oublie la conversation ici ; *tout* : dans toutes les discussions.", examples: ['reset', 'reset tout'] },
     {
       cat: 'appels',
@@ -1237,12 +1285,12 @@ export function createCommands(bot) {
         {
           icon: '🌐',
           label: 'Contacts & fichiers',
-          value: () => `${yes(settings.get('publicAi'))} .ai • ${yes(settings.get('publicProgram'))} .program • ${yes(settings.get('docs'))} fichiers`,
+          value: () => `${yes(settings.get('publicAi'))} .ai • ${yes(settings.get('publicProgram'))} .program • ${yes(settings.get('docs'))} fichiers • ${yes(settings.get('web'))} web`,
           run: (a) =>
             askFor(
               a,
               'contacts',
-              `🌐 *Contacts & fichiers*\n- *.ai* par les contacts : ${onOff(settings.get('publicAi'))} (max ${durationText(publicMax())})\n- *.program* par les contacts : ${onOff(settings.get('publicProgram'))}\n- Lecture des fichiers : ${onOff(settings.get('docs'))}\n\n*1.* Contacts : activer .ai\n*2.* Contacts : désactiver .ai\n*3.* Durée max de .ai : 15 min\n*4.* Durée max de .ai : 30 min\n*5.* Durée max de .ai : 1 h\n*6.* Activer .program pour les contacts\n*7.* Désactiver .program pour les contacts\n*8.* Activer la lecture des fichiers\n*9.* Désactiver la lecture des fichiers`,
+              `🌐 *Contacts & fichiers*\n- *.ai* par les contacts : ${onOff(settings.get('publicAi'))} (max ${durationText(publicMax())})\n- *.program* par les contacts : ${onOff(settings.get('publicProgram'))}\n- Lecture des fichiers : ${onOff(settings.get('docs'))}\n- Recherche Internet : ${onOff(settings.get('web'))}\n\n*1.* Contacts : activer .ai\n*2.* Contacts : désactiver .ai\n*3.* Durée max de .ai : 15 min\n*4.* Durée max de .ai : 30 min\n*5.* Durée max de .ai : 1 h\n*6.* Activer .program pour les contacts\n*7.* Désactiver .program pour les contacts\n*8.* Activer la lecture des fichiers\n*9.* Désactiver la lecture des fichiers\n*10.* Activer la recherche Internet\n*11.* Désactiver la recherche Internet`,
             ),
         },
       ],
@@ -1354,10 +1402,12 @@ export function createCommands(bot) {
         7: () => progPublic({ ...a, arg: 'off' }),
         8: () => docsSwitch({ ...a, arg: 'on' }),
         9: () => docsSwitch({ ...a, arg: 'off' }),
+        10: () => webSwitch({ ...a, arg: 'on' }),
+        11: () => webSwitch({ ...a, arg: 'off' }),
       }[a.arg.trim()]
       if (!choice) {
         bot.setPending(a.menuChat, { ...a.pending })
-        return a.say('❌ Réponds par un numéro de *1* à *9* (*0* pour revenir au menu).')
+        return a.say('❌ Réponds par un numéro de *1* à *11* (*0* pour revenir au menu).')
       }
       return choice()
     },
@@ -1641,6 +1691,10 @@ export function createCommands(bot) {
     ask,
     q: ask,
     question: ask,
+    web: webCmd,
+    internet: webCmd,
+    recherche: webCmd,
+    search: webCmd,
     session,
     statut: status,
     status,

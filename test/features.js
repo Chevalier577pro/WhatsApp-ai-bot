@@ -637,6 +637,45 @@ await test('Planificateur : sauvegardé, restauré après redémarrage, envoyé 
   await kv2.close()
 })
 
+await test('Recherche Internet : .web <question>, .web on/off et consignes dans le prompt', async () => {
+  const { up, ai, wa, settings, self, friend } = await makeBot('webcmd')
+  assert.equal(settings.get('web'), true, 'recherche Internet activée par défaut')
+  const queries = []
+  ai.search = async (q) => {
+    queries.push(q)
+    return {
+      query: q,
+      provider: 'duckduckgo',
+      results: [{ title: 'Météo Paris', url: 'https://meteo.fr/paris', snippet: 'Soleil 24 °C', extract: 'Grand soleil demain.' }],
+    }
+  }
+  let prompt = ''
+  ai.ask = async (q) => {
+    prompt = q
+    return { text: 'Demain à Paris : grand soleil et 24 °C.', files: [] }
+  }
+  await up(text(self, '.web météo Paris demain', { fromMe: true }), 120)
+  assert.deepEqual(queries, ['météo Paris demain'])
+  assert.match(prompt, /Résultats de recherche Internet pour « météo Paris demain »/)
+  assert.match(prompt, /Grand soleil demain\./)
+  const told = wa.textsTo(self).join('\n')
+  assert.match(told, /grand soleil et 24 °C/)
+  assert.match(told, /Recherche Internet \(duckduckgo\)/)
+
+  // .web off coupe la recherche (chat et appels) ; .web on la rallume
+  await up(text(self, '.web off', { fromMe: true }), 80)
+  assert.equal(settings.get('web'), false)
+  assert.match(wa.textsTo(self).at(-1), /Recherche Internet : \*désactivé/)
+  await up(text(self, '.web', { fromMe: true }), 80)
+  assert.match(wa.textsTo(self).at(-1), /Recherche Internet : désactivée/)
+  await up(text(self, '.web on', { fromMe: true }), 80)
+  assert.equal(settings.get('web'), true)
+
+  // un contact ne peut pas s'en servir (commande réservée au propriétaire)
+  await up(text(friend, '.web météo Lyon'), 80)
+  assert.equal(queries.length, 1)
+})
+
 await fs.rm(tmp, { recursive: true, force: true }).catch(() => {})
 const failed = results.filter((ok) => !ok).length
 console.log(`\n${results.length - failed}/${results.length} tests réussis (nouvelles fonctionnalités)`)

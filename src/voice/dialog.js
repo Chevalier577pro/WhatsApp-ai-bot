@@ -1,7 +1,10 @@
 /**
  * « Cerveau » de l'IA au téléphone : construit les consignes de l'appel et découpe ses réponses
  * en phrases pour que la voix commence à parler AVANT la fin de la génération (faible latence).
+ * Si l'interlocuteur demande quelque chose de récent, le modèle peut chercher sur Internet
+ * (<web>…</web>) : le bot cherche, redonne les résultats au modèle, puis lit sa réponse.
  */
+import { buildSearchRule, formatSearchResults, scanSearchIntent, stripSearchTags, webSearch } from '../ai/websearch.js'
 
 /**
  * Extrait les phrases complètes d'un texte en cours de génération.
@@ -65,7 +68,7 @@ export function takeSentences(input, { maxLen = 180 } = {}) {
   return { sentences: sentences.filter((s) => /[\p{L}\p{N}]/u.test(s)), rest }
 }
 
-export function callSystemPrompt({ settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'fr' }) {
+export function callSystemPrompt({ settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'fr', web = false }) {
   const botName = settings.get('botName') || 'Nova'
   const personality = settings.get('personality') || 'amical'
   const custom = settings.get('customPrompt') || ''
@@ -85,7 +88,8 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
     dir,
     `Tu es une vraie personne au téléphone : réponses COURTES (1 à 2 phrases, 25 mots maximum), spontanées, chaleureuses, personnalité : ${personality}.`,
     "IMPORTANT : ta réponse est lue à voix haute par une synthèse vocale. Donc jamais de listes, de titres, de liens, d'emojis, de markdown ni de parenthèses. Uniquement des phrases parlées naturelles.",
-    "N'utilise aucun outil ni commande. Tu n'envoies pas de messages : tu parles seulement.",
+    `N'utilise aucun outil ni commande${web ? ' (sauf la balise de recherche Internet ci-dessous)' : ''}. Tu n'envoies pas de messages : tu parles seulement.`,
+    web ? buildSearchRule({ voice: true }) : '',
     'Si tu ne comprends pas ou que la phrase est coupée, demande simplement de répéter.',
     lang,
     dateStr ? `Nous sommes le ${dateStr}.` : '',
@@ -109,9 +113,12 @@ export function isModelError(err) {
 }
 
 export class CallDialog {
-  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', altModel = CALL_BACKUP_MODEL, extraModels = [], hedgeMs = 1200, callTimeoutMs = 20_000, log, maxHistory = 24 }) {
+  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', altModel = CALL_BACKUP_MODEL, extraModels = [], hedgeMs = 1200, callTimeoutMs = 20_000, web = null, search = null, searchTimeoutMs = 3500, log, maxHistory = 24 }) {
     this.client = client // CallAiClient (routeur Z.ai / Gemini / Groq / NVIDIA) ou NvidiaClient
     this.settings = settings
+    this.webEnabled = web === null ? settings.get('web') !== false : !!web // recherche Internet (gratuite, côté bot)
+    this.search = search || webSearch // remplaçable dans les tests
+    this.searchTimeoutMs = searchTimeoutMs // au téléphone, on préfère répondre vite sans la recherche qu'attendre trop
     this.extraModels = Array.isArray(extraModels) ? extraModels.filter(Boolean) : [] // secours supplémentaires (ex : anciens modèles NVIDIA)
     this.ownerName = ownerName
     this.peerName = peerName
@@ -130,7 +137,7 @@ export class CallDialog {
     this.log = log
     this.maxHistory = maxHistory
     this.history = [] // { role: 'user' | 'assistant', content }
-    this.system = callSystemPrompt({ settings, ownerName, peerName, direction, timeZone, language })
+    this.system = callSystemPrompt({ settings, ownerName, peerName, direction, timeZone, language, web: this.webEnabled })
   }
 
   get model() {
@@ -191,6 +198,7 @@ export class CallDialog {
     const startedAt = performance.now()
     let buffer = ''
     let spoken = ''
+    let searchQuery = ''
     let sentenceIndex = 0
     let emitted = 0
     const say = (s) => {
@@ -200,6 +208,23 @@ export class CallDialog {
       } catch {}
     }
     const flush = (final = false) => {
+      // Recherche Internet (<web>…</web>) : rien n'est lu à voix haute tant que la balise est ouverte
+      if (!this.webEnabled) buffer = stripSearchTags(buffer)
+      else {
+        const intent = scanSearchIntent(buffer)
+        if (intent.state === 'query') {
+          searchQuery = intent.query
+          buffer = ''
+          return
+        }
+        if (intent.state === 'wait') {
+          if (!final) return
+          // balise jamais fermée : on garde seulement le texte éventuel avant la balise
+          const open = buffer.match(/<\s*(?:web|cherche|recherche|search)\s*>/i)
+          buffer = stripSearchTags(open ? buffer.slice(0, open.index) : '')
+          if (!buffer) return
+        }
+      }
       if (!final && emitted === 0) {
         const first = this.#takeFirst(buffer)
         if (first) {
@@ -374,7 +399,7 @@ export class CallDialog {
     } else {
       flush(true)
     }
-    return { full, spoken: spoken || full }
+    return { full, spoken: searchQuery ? spoken : spoken || full, searchQuery }
   }
 
   /**
@@ -391,6 +416,37 @@ export class CallDialog {
     return line
   }
 
+  /** Recherche Internet demandée pendant l'appel : bornée dans le temps pour ne pas faire attendre trop longtemps. */
+  async #searchForCall(query, signal) {
+    const ctl = new AbortController()
+    const onAbort = () => ctl.abort()
+    if (signal) {
+      if (signal.aborted) ctl.abort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    let timer = null
+    try {
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          ctl.abort()
+          resolve({ error: 'délai dépassé' })
+        }, this.searchTimeoutMs)
+      })
+      const found = await Promise.race([
+        Promise.resolve().then(() =>
+          this.search(query, { limit: 4, pages: 1, timeoutMs: 2500, deadlineMs: this.searchTimeoutMs, signal: ctl.signal, log: this.log }),
+        ),
+        timeout,
+      ])
+      return found?.results?.length ? found : { error: found?.error || 'aucun résultat' }
+    } catch (err) {
+      return { error: err?.message || String(err) }
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+    }
+  }
+
   /**
    * Répond à `text` (ce que l'interlocuteur vient de dire).
    * onSentence(phrase, index) est appelé dès qu'une phrase est complète → à envoyer à la voix.
@@ -401,17 +457,38 @@ export class CallDialog {
     const userText = String(text ?? '').trim()
     if (!userText || signal?.aborted) return ''
     this.history.push({ role: 'user', content: userText })
-    const history = this.history.slice(-this.maxHistory)
-    // Les messages de l'IA ne sont valides que si un tour « user » précède
-    if (history[0]?.role !== 'user') history.unshift({ role: 'user', content: `(L'appel a commencé par : ${this.greeting || 'Allô ?'})` })
-    const messages = [{ role: 'system', content: this.system }, ...history]
     try {
-      const res = await this.#stream(messages, onSentence, signal)
-      if (res?.full) {
-        this.history.push({ role: 'assistant', content: res.full })
-        this.#trim()
+      // Jusqu'à 1 recherche Internet + la réponse finale (2 passages chez le modèle au maximum)
+      const maxRounds = this.webEnabled ? 1 : 0
+      let extra = []
+      for (let round = 0; round <= maxRounds; round++) {
+        const history = [...this.history.slice(-this.maxHistory), ...extra]
+        // Les messages de l'IA ne sont valides que si un tour « user » précède
+        if (history[0]?.role !== 'user') history.unshift({ role: 'user', content: `(L'appel a commencé par : ${this.greeting || 'Allô ?'})` })
+        const messages = [{ role: 'system', content: this.system }, ...history]
+        const res = await this.#stream(messages, onSentence, signal)
+        if (!res) return ''
+        if (res.searchQuery) {
+          const query = res.searchQuery
+          const found = await this.#searchForCall(query, signal)
+          if (signal?.aborted) return ''
+          const content = found?.results?.length
+            ? `${formatSearchResults(found, { links: false, maxChars: 1800 })}\n\n[Recherche Internet terminée] Réponds maintenant à la question à la voix, en une ou deux phrases, sans lire d'adresse ni de balise.`
+            : `[Recherche Internet pour « ${query} » : aucun résultat${found?.error ? ` (${found.error})` : ''}. Dis-le simplement à l'interlocuteur, sans rien inventer.]`
+          extra = [
+            { role: 'assistant', content: `(recherche Internet : ${query})` },
+            { role: 'user', content },
+          ]
+          continue
+        }
+        const clean = stripSearchTags(res.full)
+        if (clean) {
+          this.history.push({ role: 'assistant', content: clean })
+          this.#trim()
+        }
+        return res.spoken || ''
       }
-      return res?.spoken || ''
+      return ''
     } catch (err) {
       // le message non traité est retiré pour ne pas décaler l'historique
       if (this.history[this.history.length - 1]?.content === userText) this.history.pop()

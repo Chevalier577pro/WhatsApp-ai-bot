@@ -374,6 +374,90 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
   await kv.close()
 })
 
+// ---------- recherche Internet pendant un appel ----------
+
+await test('Appel : le modèle demande une recherche Internet, le bot cherche puis lit la réponse', async () => {
+  const kv = await newKv('call-web')
+  const settings = new Settings(kv)
+  const said = []
+  const seen = []
+  const searches = []
+  let turn = 0
+  const client = {
+    chat: async (args) => {
+      seen.push(args.messages)
+      turn++
+      if (turn === 1) {
+        // Le modèle demande une recherche, en plusieurs morceaux de flux
+        args.onDelta?.('Un instant, ')
+        args.onDelta?.('<web>météo ')
+        args.onDelta?.('Paris demain</web>')
+        return { text: 'Un instant, <web>météo Paris demain</web>' }
+      }
+      args.onDelta?.('Demain à Paris, ')
+      args.onDelta?.('il fera beau.')
+      return { text: 'Demain à Paris, il fera beau.' }
+    },
+  }
+  const dialog = new CallDialog({
+    client,
+    settings,
+    ownerName: 'Alex',
+    model: 'fast/model',
+    altModel: '',
+    fallbackModel: '',
+    hedgeMs: 200,
+    log: silent,
+    search: async (q, opts) => {
+      searches.push({ q, opts })
+      return { query: q, provider: 'test', results: [{ title: 'Météo Paris', url: 'https://exemple.fr/meteo', snippet: 'Soleil 24 °C' }] }
+    },
+  })
+  assert.match(dialog.system, /<web>/, 'le prompt d’appel explique la recherche Internet')
+  const reply = await dialog.respond('Quel temps demain à Paris ?', { onSentence: (s) => said.push(s) })
+  assert.deepEqual(searches.map((s) => s.q), ['météo Paris demain'], 'le bot cherche lui-même, le modèle n’a aucun outil')
+  assert.deepEqual(said, ['Un instant,', 'Demain à Paris,', 'il fera beau.'], 'la balise n’est jamais lue à voix haute')
+  assert.equal(reply, 'Demain à Paris, il fera beau.')
+  assert.equal(seen.length, 2)
+  assert.match(String(seen[1].at(-1).content), /Météo Paris/, 'les résultats sont redonnés au modèle')
+  assert.equal(dialog.history.at(-1).content, 'Demain à Paris, il fera beau.')
+  assert.ok(!dialog.history.some((m) => /<web>/.test(m.content)), 'aucune balise dans l’historique')
+  assert.equal(turn, 2)
+
+  // Recherche trop lente : on préfère répondre vite que bloquer l'appel
+  let calls = 0
+  const slowSeen = []
+  const slowDialog = new CallDialog({
+    client: {
+      chat: async (args) => {
+        calls++
+        slowSeen.push(args.messages)
+        if (calls === 1) return { text: '<web>score du match</web>' }
+        return { text: "Je n'ai pas réussi à chercher, désolé." }
+      },
+    },
+    settings,
+    ownerName: 'Alex',
+    model: 'fast/model',
+    altModel: '',
+    fallbackModel: '',
+    hedgeMs: 200,
+    searchTimeoutMs: 30,
+    log: silent,
+    search: () => new Promise(() => {}),
+  })
+  const slowSaid = []
+  const slowReply = await slowDialog.respond('Quel est le score ?', { onSentence: (s) => slowSaid.push(s) })
+  assert.equal(slowReply, "Je n'ai pas réussi à chercher, désolé.")
+  assert.match(String(slowSeen[1].at(-1).content), /aucun résultat.*délai dépassé/s)
+
+  // Recherche désactivée (.web off) : pas de consigne, et la balise est retirée quand même
+  settings.set('web', false)
+  const offDialog = new CallDialog({ client: { chat: async () => ({ text: 'Bonjour.' }) }, settings, log: silent })
+  assert.doesNotMatch(offDialog.system, /<web>/)
+  await kv.close()
+})
+
 // ---------- file de parole & session d'appel ----------
 
 await test('File de parole : joue dans l’ordre et se coupe à l’interruption', async () => {
