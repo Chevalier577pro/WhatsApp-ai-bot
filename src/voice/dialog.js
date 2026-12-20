@@ -97,18 +97,19 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
 
 const MODEL_ERRORS = new Set([400, 403, 404, 410, 422])
 
-/** Modèle de secours rapide si le modèle du chat (ex : Ultra 550B) est indisponible ou saturé. */
-export const CALL_BACKUP_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'
+/** Modèle de secours rapide si le modèle d'appel (ex : Z.ai) est indisponible ou saturé : Gemini Flash-Lite gratuit. */
+export const CALL_BACKUP_MODEL = 'gemini/gemini-3.5-flash-lite'
 
 /** Erreur qui signifie « ce modèle ne marche pas / n'est pas accessible » (et non une panne réseau). */
 export function isModelError(err) {
-  return !!err && (MODEL_ERRORS.has(Number(err.status)) || err.kind === 'model')
+  return !!err && (MODEL_ERRORS.has(Number(err.status)) || err.kind === 'model' || err.kind === 'config')
 }
 
 export class CallDialog {
-  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', altModel = CALL_BACKUP_MODEL, hedgeMs = 1200, callTimeoutMs = 20_000, log, maxHistory = 24 }) {
-    this.client = client // NvidiaClient (chat)
+  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', altModel = CALL_BACKUP_MODEL, extraModels = [], hedgeMs = 1200, callTimeoutMs = 20_000, log, maxHistory = 24 }) {
+    this.client = client // CallAiClient (routeur Z.ai / Gemini / Groq / NVIDIA) ou NvidiaClient
     this.settings = settings
+    this.extraModels = Array.isArray(extraModels) ? extraModels.filter(Boolean) : [] // secours supplémentaires (ex : anciens modèles NVIDIA)
     this.ownerName = ownerName
     this.peerName = peerName
     this.direction = direction
@@ -213,9 +214,10 @@ export class CallDialog {
       }
     }
 
-    // Ordre : modèle rapide des appels, modèle de secours rapide (ex : Nano Omni), modèle principal du chat.
+    // Ordre : modèle rapide des appels (ex : Z.ai GLM Flash), secours rapide gratuit (ex : Gemini Flash-Lite),
+    // autres secours (anciens modèles rapides NVIDIA), puis modèle principal du chat.
     // Un modèle qui a répondu « inaccessible » n'est plus retenté pendant le reste de l'appel.
-    const allModels = [...new Set([this.model, this.altModel, this.fallbackModel].filter(Boolean))]
+    const allModels = [...new Set([this.model, this.altModel, ...this.extraModels, this.fallbackModel].filter(Boolean))]
     let models = allModels.filter((m) => !this.brokenModels.has(m))
     if (!models.length) {
       this.brokenModels.clear()

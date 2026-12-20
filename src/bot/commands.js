@@ -164,7 +164,7 @@ export function createCommands(bot) {
       return say(`📞 Appels IA : *désactivé ⛔*\nQuand ce contact t'appelle, ton téléphone sonne normalement.${stopped ? '\n_Appel IA en cours raccroché._' : ''}`)
     }
     const voice = voicePreset(settings.get('voice'))
-    const warn = !ai.client.configured ? "\n⚠️ NVIDIA_API_KEY manquante : l'IA ne pourra pas répondre aux appels." : ''
+    const warn = !ai.client.configured && !bot.calls?.client?.configured ? "\n⚠️ Aucune clé IA configurée : ajoute ZAI_API_KEY (gratuit, pour les appels) ou NVIDIA_API_KEY (chat)." : ''
     const notReady = !bot.calls?.ready ? "\n⚠️ Service d'appels en cours de connexion : patiente quelques secondes." : ''
     return say(
       `📞 Appels IA : *activé ✅*\nQuand *${bot.label(t.chat)}* t'appelle, l'IA décroche à ta place et répond avec la voix ${voice.emoji} *${voice.label}* (change-la avec *${P}voix*).\n_Sur ton téléphone, l'appel sera pris par le bot (il ne sonnera plus chez toi). *${P}autoaicall off* pour rendre la main à ton téléphone._${warn}${notReady}`,
@@ -213,8 +213,8 @@ export function createCommands(bot) {
     )
   }
 
-  // Modèles rapides conseillés pour les appels (réponse vocale en quelques secondes)
-  const CALL_MODELS = ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3.5-bolt-e4b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'google/gemma-3-4b-it', 'z-ai/glm-5.3-flash']
+  // Modèles rapides conseillés pour les appels (gratuits, réponse vocale en ~1 s) — préfixe = fournisseur
+  const CALL_MODELS = ['zai/glm-4.7-flash', 'zai/glm-4.5-flash', 'gemini/gemini-3.5-flash-lite', 'groq/openai/gpt-oss-20b']
 
   /** .modelappel [modèle|auto] : choisit le modèle rapide utilisé pendant les appels vocaux. */
   async function modelCallCmd({ arg, say }) {
@@ -226,7 +226,7 @@ export function createCommands(bot) {
           `⚡ *Modèle des appels vocaux* : ${current ? `\`${current}\`` : '_comme le chat (plus lent)_'}`,
           '',
           'Pour répondre vite au téléphone, l’appel utilise un modèle rapide à part (réponses courtes).',
-          'Modèles conseillés :',
+          'Modèles gratuits conseillés (préfixe = service : `zai/`, `gemini/`, `groq/` ; sinon NVIDIA) :',
           ...CALL_MODELS.map((m) => `- \`${m}\``),
           '',
           `👉 *${P}modelappel <nom>* pour changer • *${P}modelappel auto* pour utiliser le modèle du chat.`,
@@ -241,6 +241,7 @@ export function createCommands(bot) {
     settings.set('callModel', a)
     return say(
       `⚡ Modèle des appels vocaux : \`${a}\` ✅\n_Utilisé aux prochains appels (réponses courtes). Si ce modèle n'est pas accessible, l'appel bascule sur ${settings.get('model')}._`,
+      // (le secours rapide gratuit — Gemini Flash-Lite par défaut — est essayé avant le modèle du chat)
     )
   }
 
@@ -860,7 +861,12 @@ export function createCommands(bot) {
         `📊 *Statut de ${s.botName}*`,
         `- WhatsApp : ${st.connected ? 'connecté ✅' : st.status}${wa.me?.number ? ` (+${wa.me.number})` : ''}`,
         `- Modèle : ${s.model}`,
-        `- Clé NVIDIA : ${ai.client.configured ? 'configurée ✅' : 'manquante ❌'}`,
+        `- Clé NVIDIA (chat) : ${ai.client.configured ? 'configurée ✅' : 'manquante ❌'}`,
+        ...(bot.calls?.client?.providers
+          ? [
+              `- Appels gratuits (sans NVIDIA) : IA ${bot.calls.client.providers.zai?.configured ? 'Z.ai ✅' : 'Z.ai ❌'} • ${bot.calls.client.providers.gemini?.configured ? 'Gemini ✅' : 'Gemini ❌'} • écoute ${bot.calls.client.providers.groq?.configured ? 'Groq ✅' : 'Groq ❌'}`,
+            ]
+          : []),
         `- Discussions actives : ${a.length} assistant • ${m.length} à ta place • ${x.length} avec ${P}aai • ${c.length} appels IA`,
         `- Appels vocaux IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'}${liveCalls.length ? ` • ${liveCalls.length} en cours` : ''} • voix ${voicePreset(s.voice).emoji} ${voicePreset(s.voice).label}`,
         `- Conversations en mémoire : ${memory.count()}`,
@@ -988,7 +994,7 @@ export function createCommands(bot) {
       short: 'modèle rapide utilisé au téléphone',
       detail:
         "Pendant les appels, l'IA utilise un modèle rapide à part (réponses courtes et immédiates) pour ne pas faire attendre l'interlocuteur. Tape .modelappel pour voir le modèle actuel et les modèles conseillés, .modelappel <nom> pour le changer, .modelappel auto pour reprendre le modèle du chat. Si le modèle choisi n'est pas accessible, l'appel bascule tout seul sur le modèle habituel.",
-      examples: ['modelappel', 'modelappel nvidia/nemotron-3.5-bolt-e4b', 'modelappel auto'],
+      examples: ['modelappel', 'modelappel zai/glm-4.7-flash', 'modelappel gemini/gemini-3.5-flash-lite', 'modelappel auto'],
     },
     { cat: 'modele', cmd: 'models', args: '[page ou mot]', short: 'liste des modèles NVIDIA', detail: 'Liste des modèles NVIDIA par pages de 15, ou recherche par mot.', examples: ['models', 'models 2', 'models llama'] },
     { cat: 'modele', cmd: 'model', args: '<numéro ou nom>', short: 'choisir le modèle', detail: "Change le modèle de l'IA. Il est testé tout de suite ; s'il ne marche pas, l'ancien revient.", examples: ['model 3', 'model deepseek'] },

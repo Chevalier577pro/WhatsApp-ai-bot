@@ -83,14 +83,26 @@ export const config = Object.freeze({
   // Site d'appairage public (génère les SESSION_ID). Le bot n'héberge aucun site.
   pairingSiteUrl: env('PAIRING_SITE_URL', 'https://chevalier577pro.github.io/whatsapp-pairing-site').replace(/\/+$/, ''),
 
-  // Appels IA (voix) : tout est gratuit (voix Piper + reconnaissance whisper.cpp hors ligne)
+  // Appels IA (voix) : gratuits et illimités, sans NVIDIA (voix Piper + écoute Groq / Gemini / whisper.cpp hors ligne)
   voice: Object.freeze({
-    stt: env('VOICE_STT', 'local').toLowerCase(), // local (hors ligne) | api (modèle audio NVIDIA) | auto
-    sttModel: env('VOICE_STT_MODEL', env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning')),
+    // Écoute : auto (Groq puis Gemini puis hors ligne) | groq | gemini | local | api (ancien : NVIDIA) | auto
+    stt: env('VOICE_STT', 'auto').toLowerCase(),
+    // Clés gratuites sans carte : Groq (console.groq.com/keys) et Google AI Studio (aistudio.google.com/apikey)
+    groqApiKey: env('GROQ_API_KEY'),
+    geminiApiKey: env('GEMINI_API_KEY'),
+    sttModel: env('VOICE_STT_MODEL', 'whisper-large-v3-turbo'), // modèle Groq
+    geminiSttModel: env('VOICE_GEMINI_STT_MODEL', 'gemini-transcribe-1'),
+    nvidiaSttModel: env('VOICE_NVIDIA_STT_MODEL', env('NVIDIA_VISION_MODEL', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning')), // ancien mode « api »
     whisperModel: env('VOICE_WHISPER_MODEL', 'base'),
     language: env('VOICE_LANGUAGE', 'fr'),
-    // Modèle rapide pour les appels (réponse en < 2 s) ; '' = même modèle que le chat
-    model: env('VOICE_CALL_MODEL', 'nvidia/nemotron-3.5-lightning-30b-a3b'),
+    // IA des appels (réponses courtes, < 1 s) : Z.ai GLM Flash gratuit, puis Gemini Flash-Lite gratuit
+    //   zai/glm-4.7-flash | zai/glm-4.5-flash | gemini/gemini-3.5-flash-lite | groq/openai/gpt-oss-20b
+    model: env('VOICE_CALL_MODEL', 'zai/glm-4.7-flash'),
+    backupModel: env('VOICE_CALL_BACKUP_MODEL', 'gemini/gemini-3.5-flash-lite'),
+    zaiApiKey: env('ZAI_API_KEY'),
+    zaiBaseUrl: env('ZAI_BASE_URL', 'https://api.z.ai/api/paas/v4').replace(/\/+$/, ''),
+    groqBaseUrl: env('GROQ_BASE_URL', 'https://api.groq.com/openai/v1').replace(/\/+$/, ''),
+    geminiBaseUrl: env('GEMINI_BASE_URL', 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, ''),
     silenceMs: Math.max(200, int('CALL_SILENCE_MS', 600)),
     ringTimeoutSec: Math.max(10, int('CALL_RING_TIMEOUT', 45)),
     maxMinutes: Math.max(1, int('CALL_MAX_MINUTES', 20)),

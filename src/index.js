@@ -12,6 +12,7 @@ import { createHealthServer } from './health.js'
 import { MediaService } from './media/youtube.js'
 import { startHeartbeat } from './heartbeat.js'
 import { CallService } from './voice/service.js'
+import { createCallAiClient } from './voice/callai.js'
 
 async function main() {
   logger.info('🚀 Démarrage du bot WhatsApp IA…')
@@ -46,8 +47,9 @@ async function main() {
   const ai = new AIEngine({ client, settings, timeZone: config.timeZone, generator })
   const media = new MediaService({ options: config.media, log: logger, kv })
   const bot = new Bot({ wa, kv, settings, ai, config, log: logger, media })
-  // Appels vocaux IA (vrais appels WhatsApp via baileys-voip, voix Piper + écoute whisper.cpp hors ligne)
-  const calls = new CallService({ wa, settings, config, client, log: logger, bot })
+  // Appels vocaux IA : gratuits et sans NVIDIA (voix Piper, écoute Groq / Gemini / whisper.cpp, IA Z.ai GLM Flash / Gemini)
+  const callClient = createCallAiClient({ config, nvidia: client, log: logger })
+  const calls = new CallService({ wa, settings, config, client: callClient, log: logger, bot })
   bot.calls = calls
   bot.attach()
   // .song / .video : prépare yt-dlp et ffmpeg en arrière-plan (téléchargés au besoin)

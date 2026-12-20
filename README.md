@@ -1,6 +1,7 @@
 # 🤖 Bot WhatsApp IA (NVIDIA)
 
 Un bot WhatsApp **100 % en français**, propulsé par les modèles IA de **NVIDIA** (**Nemotron 3 Ultra** comme IA par défaut, **Nemotron 3 Nano Omni** pour comprendre audio / vidéo / image, **Cosmos3 Nano** pour générer images et vidéos, et tous les autres modèles du catalogue NVIDIA).
+Exception : les **appels vocaux** (`.aicall` / `.autoaicall`) sont **gratuits et sans NVIDIA** — IA **Z.ai GLM Flash** (+ secours **Gemini Flash-Lite**), écoute **Groq Whisper** (+ secours **Gemini Transcribe**, puis whisper.cpp hors ligne) et voix **Piper** ; voir « Appels vocaux IA » plus bas.
 Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à un **SESSION_ID** généré en une minute sur le **[site d'appairage public](https://chevalier577pro.github.io/whatsapp-pairing-site)**.
 
 **Chacun héberge son propre bot** (GitHub Actions gratuit, ta propre clé NVIDIA) : ce dépôt ne contient que le bot, pas le site. L'appairage se fait uniquement sur le site ci-dessus.
@@ -15,7 +16,7 @@ Il se connecte à **ton propre compte WhatsApp** (comme WhatsApp Web) grâce à 
 - 🤖 **`.ai`** : un assistant IA répond aux messages de la discussion où tu l'actives.
 - 🪞 **`.meai`** : l'IA répond **à ta place**, avec ton style (et se tait si tu réponds toi-même).
 - 🙋 **`.aai`** : l'IA te répond **aussi à toi** dans une discussion ou un groupe où `.ai` ou `.meai` est actif.
-- 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit et illimité** (voix Piper + écoute whisper.cpp hors ligne). À la fin de chaque appel, le bot envoie dans « Moi » le résumé **et la transcription complète** (ce que l'interlocuteur a dit + ce que l'IA a répondu), activée par défaut et désactivable avec **`.transcription off`**. Pour la réactivité (« comme ChatGPT »), l'accueil est immédiat, la fin de phrase est détectée en 0,6 s et un **modèle rapide dédié aux appels** répond en quelques secondes (modifiable avec **`.modelappel`**, bascule automatique sur le modèle du chat s'il est indisponible).
+- 📞 **Appels vocaux IA (nouveau)** : de **vrais appels WhatsApp** (pas de lien) ! **`.aicall`** appelle un contact et l'IA lui parle à la voix (elle comprend la conversation, répond instantanément et se tait si on lui coupe la parole) ; **`.autoaicall`** fait répondre l'IA aux appels entrants d'un contact ; **`.voix`** choisit sa voix (femme, homme, alien, robot, chipmunk, démon…). Tout est **gratuit** (voix Piper + écoute gratuite Groq/Gemini, ou whisper.cpp hors ligne en dernier recours) et **sans NVIDIA pour le téléphone** : le chat reste sur NVIDIA, seuls les appels utilisent Z.ai GLM Flash / Gemini Flash-Lite / Groq Whisper (clés gratuites `ZAI_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`). À la fin de chaque appel, le bot envoie dans « Moi » le résumé **et la transcription complète** (ce que l'interlocuteur a dit + ce que l'IA a répondu), activée par défaut et désactivable avec **`.transcription off`**. Pour la réactivité (« comme ChatGPT »), l'accueil est immédiat, la fin de phrase est détectée en 0,6 s et un **modèle rapide dédié aux appels** répond en ~1 s (modifiable avec **`.modelappel`**, bascule automatique sur Gemini Flash-Lite puis sur le modèle du chat s'il est indisponible).
 - 💬 **IA privée** : active `.ai` dans ta discussion « Moi » pour discuter avec ton IA.
 - 🛰️ **IA spécialisées (nouveau)** : l'IA par défaut comprend ta demande, puis choisit qui répond.
   - Question normale → elle répond elle-même, comme d'habitude.
@@ -211,14 +212,14 @@ Le bot passe et répond à de **vrais appels vocaux WhatsApp** (pas de lien, pas
 
 **Comment ça marche ?**
 - **Voix** (`.voix`) : `Femme` (défaut), `Homme`, `Femme 2 (douce)`, `Homme 2 (grave)`, `Alien`, `Robot`, `Chipmunk` (voix aiguë) et `Démon` — toutes en français, synthèse **Piper** 100 % locale et gratuite. Les voix à effet (alien, robot…) passent par ffmpeg avec un repli JavaScript si ffmpeg n'est pas installé.
-- **Écoute** : reconnaissance vocale **whisper.cpp** locale par défaut (`VOICE_STT=local`) → gratuite, illimitée, sans clé API. La langue est **forcée en français** (`VOICE_LANGUAGE=fr`) : la détection automatique confondait les phrases courtes avec du turc ou de l'anglais. `VOICE_STT=api` tente le modèle audio NVIDIA (si ta clé y a accès) et retombe tout seul sur le local en cas d'erreur ; `VOICE_STT=auto` essaie l'API puis le local.
-- **Réponse rapide** : accueil immédiat (« Allô ? ») sans appel au modèle, silence de fin de phrase détecté en **0,6 s**, parole **phrase par phrase** dès la première virgule, et **modèle rapide dédié aux appels** (`VOICE_CALL_MODEL` / `.modelappel`) lancé en parallèle du modèle principal si le rapide tarde plus de 1,2 s — le premier qui répond parle. L'interlocuteur peut couper la parole en parlant (**barge-in**, `.stop` ou `CALL_MAX_MINUTES` pour couper), ce qui arrête aussi la génération.
+- **Écoute** : gratuite et **sans NVIDIA**. Par défaut (`VOICE_STT=auto`), l'audio part chez **Groq** (Whisper `large-v3-turbo`, ~0,3 à 1 s, très précis en français — clé gratuite `GROQ_API_KEY`), puis **Gemini Transcribe 1** en secours (`GEMINI_API_KEY`), puis **whisper.cpp hors ligne** en dernier recours (aucune clé, plus lent ~1,7 s). Si un service atteint son quota (429), le bot bascule tout seul sur le suivant pendant 10 min. La langue est **forcée en français** (`VOICE_LANGUAGE=fr`). `VOICE_STT=local` force le hors ligne, `groq` ou `gemini` force un service.
+- **Réponse rapide** : accueil immédiat (« Allô ? ») sans appel au modèle, silence de fin de phrase détecté en **0,6 s**, parole **phrase par phrase** dès la première virgule, et **IA d'appel gratuite dédiée** (`VOICE_CALL_MODEL` / `.modelappel`) : **Z.ai GLM Flash** (`zai/glm-4.7-flash`, gratuit sans quota/jour, clé `ZAI_API_KEY`) avec **Gemini Flash-Lite** (`gemini/gemini-3.5-flash-lite`, clé `GEMINI_API_KEY`) en secours parallèle si le premier tarde plus de 1,2 s — le premier qui répond parle. Sans aucune clé gratuite, l'appel retrouve les anciens modèles rapides NVIDIA (`nvidia/nemotron-3.5-lightning-30b-a3b`…) puis le modèle du chat. L'interlocuteur peut couper la parole en parlant (**barge-in**, `.stop` ou `CALL_MAX_MINUTES` pour couper), ce qui arrête aussi la génération.
 - **Conversation** : l'IA se souvient de tout l'échange pendant l'appel, dit bonjour en décrochant (sans le répéter ensuite), et raccroche après 45 s de silence. Un **résumé de l'appel** et sa **transcription** t'est envoyé dans ta discussion « Moi ».
 - **Appels entrants** : `.autoaicall` ne marche que dans une discussion privée (pas dans « Moi » ni dans un groupe) ; les appels de groupe ne sont jamais pris par l'IA. ⚠️ Quand l'IA décroche à ta place, **ton téléphone ne sonne plus** pour cet appel (c'est le bot qui est en ligne). Le bot doit rester connecté pendant l'appel.
 - **Appels sortants** : la personne appelée doit décrocher sur son téléphone (sonnerie max `CALL_RING_TIMEOUT`, 45 s par défaut) ; le premier message te dit si elle a décroché, raccroché ou si elle n'a pas répondu. L'IA ne peut pas appeler « Moi » ni un groupe.
-- **Gratuit à 100 %** : dès que le bot se connecte (en arrière-plan), il télécharge tout seul dans `bin/voice/` Piper, whisper.cpp et les modèles français (~60 Mo par voix, ~60 Mo pour l'écoute `base`) — **1 à 2 min une seule fois** (ensuite c'est réutilisé ; si tu changes de voix, seule la nouvelle voix se télécharge au premier appel avec elle). Ensuite tout tourne en local, sans limite de durée ni de nombre d'appels.
-- ⚠️ **Sur GitHub Actions**, le disque est effacé à chaque run (~6 h) : ces téléchargements (~250 Mo) se refont en arrière-plan au démarrage de chaque run. Le service d'appels se rebranche tout seul après chaque relais ; un appel en cours est coupé au relais (~30 s de coupure toutes les ~6 h).
-- Prérequis : **Node.js 20+** (déjà demandé), Linux x64 ou Windows (`node-datachannel` est natif ; GitHub Actions `ubuntu-latest` convient). Sur un Linux perso, `libgomp1` est nécessaire pour whisper.cpp (`sudo apt install libgomp1`, déjà présent sur les runners GitHub et la plupart des distributions). Un seul bot/appel par contact à la fois, 3 appels simultanés au maximum.
+- **Gratuit, sans NVIDIA pour le téléphone** : le chat, la vision et les images restent sur NVIDIA ; seuls les appels utilisent ces services gratuits (Z.ai, Groq, Gemini). Les clés sont gratuites et sans carte bancaire : `ZAI_API_KEY` (https://z.ai/manage-apikey/apikey-list), `GROQ_API_KEY` (https://console.groq.com/keys), `GEMINI_API_KEY` (https://aistudio.google.com/apikey) — à mettre dans Settings → Secrets and variables → Actions → Secrets. Côté bot, Piper (voix) et, seulement si aucune clé gratuite n'est configurée, whisper.cpp sont téléchargés une fois dans `bin/voice/` (~60 Mo par voix).
+- ⚠️ **Sur GitHub Actions**, le disque est effacé à chaque run (~6 h) : ces téléchargements (~60–250 Mo) se refont en arrière-plan au démarrage de chaque run. Le service d'appels se rebranche tout seul après chaque relais ; un appel en cours est coupé au relais (~30 s de coupure toutes les ~6 h).
+- Prérequis : **Node.js 20+** (déjà demandé), Linux x64 ou Windows (`node-datachannel` est natif ; GitHub Actions `ubuntu-latest` convient). Un seul bot/appel par contact à la fois, 3 appels simultanés au maximum. Quotas gratuits indicatifs (déc. 2026) : Groq 10 req/min et 100 req/jour (7 200 s d'audio/jour), Gemini Transcribe 30 req/min et 300/jour, Z.ai sans quota quotidien publié (~1 requête à la fois).
 
 ### 📎 Fichiers et images lus par l'IA
 
@@ -390,10 +391,16 @@ Bot   : 🎬 [vidéo]                                          ← envoyée par 
 | `VIDEO_MAX_HEIGHT` | Hauteur max des vidéos | `480` |
 | `MEDIA_MAX_MB` | Taille max d'un fichier envoyé | `100` |
 | `YTDLP_PATH` · `FFMPEG_PATH` · `YTDLP_ARGS` | Avancé : chemins perso, options yt-dlp en plus | — |
-| `VOICE_STT` | Écoute des appels : `local` (whisper.cpp hors ligne) · `api` (modèle audio NVIDIA, repli local si erreur) · `auto` | `local` |
-| `VOICE_WHISPER_MODEL` | Modèle whisper.cpp : `tiny` (rapide) · `base` · `small` (plus précis, plus lent) | `base` |
-| `VOICE_LANGUAGE` | Langue parlée pendant les appels : `fr` (défaut ; transcription forcée en français) ou `en`, `es`… | `fr` |
-| `VOICE_STT_MODEL` | Modèle NVIDIA utilisé avec `VOICE_STT=api/auto` | `NVIDIA_VISION_MODEL` |
+| `VOICE_STT` | Écoute des appels : `auto` (Groq → Gemini → whisper.cpp hors ligne) · `groq` · `gemini` · `local` (hors ligne) · `api` (ancien : NVIDIA puis secours) | `auto` |
+| `GROQ_API_KEY` | Clé gratuite Groq (https://console.groq.com/keys) : écoute Whisper large-v3-turbo (~0,3–1 s) — 10 req/min, 100/jour, 7 200 s d'audio/jour | — |
+| `GEMINI_API_KEY` | Clé gratuite Google AI Studio (https://aistudio.google.com/apikey) : secours écoute Gemini Transcribe 1 (300/jour) et IA Gemini Flash-Lite | — |
+| `ZAI_API_KEY` | Clé gratuite Z.ai (https://z.ai/manage-apikey/apikey-list) : IA des appels GLM Flash (gratuit, ~1 req/s) | — |
+| `VOICE_STT_MODEL` · `VOICE_GEMINI_STT_MODEL` | Modèle Groq (écoute) · modèle Gemini Transcribe (secours) | `whisper-large-v3-turbo` · `gemini-transcribe-1` |
+| `VOICE_WHISPER_MODEL` | Modèle whisper.cpp hors ligne (dernier recours) : `tiny` (rapide) · `base` · `small` (plus précis, plus lent) | `base` |
+| `VOICE_LANGUAGE` | Langue parlée pendant les appels : `fr` (défaut ; reconnaissance forcée en français) ou `en`, `es`… | `fr` |
+| `VOICE_CALL_MODEL` · `VOICE_CALL_BACKUP_MODEL` | IA des appels : préfixe = service (`zai/`, `gemini/`, `groq/`, sinon NVIDIA) · secours rapide gratuit | `zai/glm-4.7-flash` · `gemini/gemini-3.5-flash-lite` |
+| `ZAI_BASE_URL` · `GROQ_BASE_URL` · `GEMINI_BASE_URL` | Avancé : URLs des services d'appels (Groq sert aussi à l'écoute) | URLs officielles |
+| `CALL_SILENCE_MS` | Silence (ms) qui marque la fin d'une phrase au téléphone | `600` |
 | `CALL_RING_TIMEOUT` · `CALL_MAX_MINUTES` | Durée max de sonnerie d'un appel sortant (s) · durée max d'un appel IA (min) | `45` · `20` |
 
 Les réglages modifiés depuis WhatsApp (`.nom`, `.model`, `.temp`, `.voix`…) sont enregistrés et passent avant les variables d'environnement.
@@ -434,7 +441,7 @@ Si le bot semble arrêté : onglet **Actions** → vérifie qu'un run « Héberg
 | Fichier trop lourd ou trop long | Augmente `MEDIA_MAX_MB`, `SONG_MAX_MINUTES` ou `VIDEO_MAX_MINUTES`. |
 | `.aicall` dit « pas disponibles » | Attends quelques secondes après la connexion (le service d'appels se branche à l'ouverture du socket), vérifie que le bot est connecté, puis relance. Le premier appel télécharge Piper / whisper / la voix (1-2 min) : le message d'attente reste affiché. |
 | Le téléphone ne sonne plus pour un contact | `.autoaicall` est activé dans sa discussion : l'IA décroche à ta place. Tape `.autoaicall off` pour que ton téléphone sonne de nouveau. |
-| L'appel IA ne répond rien / l'IA n'entend pas | Vérifie `NVIDIA_API_KEY` (l'IA ne peut pas répondre sans) et que le micro de ton correspondant n'est pas coupé. En cas de bruit, essaie `VOICE_WHISPER_MODEL=small` (plus précis, plus lent). |
+| L'appel IA ne répond rien / l'IA n'entend pas | Vérifie au moins une clé d'appel gratuite (`ZAI_API_KEY` pour l'IA, `GROQ_API_KEY` pour l'écoute) et `NVIDIA_API_KEY` (secours final pour l'IA), et que le micro de ton correspondant n'est pas coupé. Les journaux « Appel : délai avant la voix de l'IA » donnent `sttMs` (écoute), `llmMs` (IA) et `ttsMs` (voix). Sans aucune clé, l'appel utilise whisper.cpp hors ligne (`VOICE_WHISPER_MODEL=small` plus précis, plus lent). |
 | Voix bizarre / pas d'effet | Les effets (alien, robot…) utilisent ffmpeg s'il est installé (`FFMPEG_PATH`), sinon un repli JavaScript automatique. Les téléchargements de voix se font au premier appel : voir les logs (`bin/voice/`). |
 | Appel coupé au bout de ~6 h | Sur GitHub Actions, le relais coupe brièvement le bot (~30 s) : évite les appels très longs à l'approche de la fin du run (ou héberge-le sur ton PC / un serveur pour des appels sans coupure). |
 
@@ -451,7 +458,7 @@ src/
 ├── ai/            client NVIDIA (réponses en flux), Cosmos (génération), IA spécialisées, prompts
 ├── storage/       stockage fichier ou MongoDB
 ├── media/         .song / .video : recherche YouTube, yt-dlp, ffmpeg
-├── voice/         appels vocaux IA : baileys-voip, Piper (voix), whisper.cpp (écoute), dialogue, VAD / barge-in
+├── voice/         appels vocaux IA : baileys-voip, Piper (voix), écoute gratuite Groq / Gemini / whisper.cpp, IA Z.ai / Gemini, VAD / barge-in
 └── utils/         petits outils (numéros, cache)
 scripts/           téléchargement de yt-dlp (npm install) et hôte GitHub Actions
 .github/workflows/ workflow « Bot WhatsApp (24h/24) »

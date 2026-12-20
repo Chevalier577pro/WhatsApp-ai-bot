@@ -26,7 +26,8 @@ import {
 import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
 import { NvidiaClient } from '../src/ai/nvidia.js'
-import { Transcriber, sttLanguage, whisperArgs } from '../src/voice/stt.js'
+import { Transcriber, geminiTranscribe, groqTranscribe, sttLanguage, whisperArgs } from '../src/voice/stt.js'
+import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelId, callProvider } from '../src/voice/callai.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
 import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
@@ -363,7 +364,7 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
   assert.equal(await pending, '')
   assert.equal(sawAbort, true, 'le signal est transmis au modèle')
   assert.equal(abortDialog.history.some((m) => m.content === 'Attends'), false, 'tour utilisateur retiré')
-  assert.deepEqual(settings.get('callModel'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
+  assert.deepEqual(settings.get('callModel'), 'zai/glm-4.7-flash')
   assert.equal(settings.get('callLanguage'), 'fr', 'transcription et réponses en français par défaut')
 
   const sys = callSystemPrompt({ settings, ownerName: 'Alex', direction: 'incoming', peerName: 'Bob' })
@@ -799,7 +800,7 @@ await test('Appels : transcription complète envoyée dans « Moi », activée p
 await test('Réglages : transcription activée par défaut', () => {
   const d = new Settings({ get: () => null, set: () => {}, kind: 'test' })
   assert.equal(d.get('callTranscript'), true)
-  assert.equal(d.get('callModel'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
+  assert.equal(d.get('callModel'), 'zai/glm-4.7-flash')
   assert.equal(d.get('callSilenceMs'), 600, 'fin de phrase détectée en 0,6 s')
 })
 
@@ -819,11 +820,397 @@ await test('Transcription : français forcé par défaut (whisper -l fr) et migr
   const migrated = new Map([['settings', { defaultsVersion: 3, callLanguage: 'auto', model: 'nvidia/nemotron-3-ultra-550b-a55b' }]])
   const s1 = new Settings({ get: (k) => migrated.get(k), set: (k, v) => migrated.set(k, v), kind: 'memory' })
   assert.equal(s1.get('callLanguage'), 'fr')
-  assert.equal(s1.get('defaultsVersion'), 4)
-  assert.equal(migrated.get('settings').defaultsVersion, 4)
+  assert.equal(s1.get('defaultsVersion'), 5)
+  assert.equal(migrated.get('settings').defaultsVersion, 5)
+  assert.equal(s1.get('callModel'), 'zai/glm-4.7-flash', 'modèle d’appel par défaut : Z.ai GLM Flash (gratuit)')
   const kept = new Map([['settings', { defaultsVersion: 3, callLanguage: 'en' }]])
   const s2 = new Settings({ get: (k) => kept.get(k), set: (k, v) => kept.set(k, v), kind: 'memory' })
   assert.equal(s2.get('callLanguage'), 'en', 'choix explicite conservé')
+  // v5 : l'ancien modèle d'appel NVIDIA par défaut (ou « comme le chat ») migre vers Z.ai ; un choix explicite reste
+  for (const old of ['nvidia/nemotron-3.5-lightning-30b-a3b', '', undefined]) {
+    const m = new Map([['settings', { defaultsVersion: 4, callModel: old }]])
+    const s = new Settings({ get: (k) => m.get(k), set: (k, v) => m.set(k, v), kind: 'memory' })
+    assert.equal(s.get('callModel'), 'zai/glm-4.7-flash')
+    assert.equal(s.get('defaultsVersion'), 5)
+  }
+  const keptModel = new Map([['settings', { defaultsVersion: 4, callModel: 'google/gemma-3-4b-it' }]])
+  const s4 = new Settings({ get: (k) => keptModel.get(k), set: (k, v) => keptModel.set(k, v), kind: 'memory' })
+  assert.equal(s4.get('callModel'), 'google/gemma-3-4b-it', 'modèle d’appel explicite conservé')
+})
+
+// ---------- écoute gratuite (Groq / Gemini) et IA des appels (Z.ai / Gemini), sans NVIDIA ----------
+
+const loudPcm = (ms = 1000) => {
+  const n = Math.round((ms / 1000) * 16000)
+  const b = Buffer.alloc(n * 2)
+  for (let i = 0; i < n; i++) b.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / 16000) * 8000), i * 2)
+  return b
+}
+const jsonRes = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json' } })
+const sseRes = (chunks) =>
+  new Response(
+    new ReadableStream({
+      start(c) {
+        const enc = new TextEncoder()
+        for (const ch of chunks) c.enqueue(enc.encode(ch))
+        c.close()
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  )
+
+await test('Écoute gratuite : Groq Whisper d’abord, puis Gemini Transcribe, puis hors ligne (bascule sur quota)', async () => {
+  const calls = []
+  let groqStatus = 200
+  let geminiStatus = 200
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url)
+    calls.push({ url: u, init })
+    if (u.startsWith('https://api.groq.com/openai/v1/audio/transcriptions')) {
+      if (groqStatus !== 200) return jsonRes({ error: { message: 'Rate limit reached' } }, groqStatus)
+      return jsonRes({ text: ' Bonjour, ça va ? ' })
+    }
+    if (u.includes('generativelanguage.googleapis.com/v1beta/models/gemini-transcribe-1:generateContent')) {
+      if (geminiStatus !== 200) return jsonRes({ error: { code: geminiStatus, message: 'quota' } }, geminiStatus)
+      return jsonRes({ candidates: [{ content: { parts: [{ text: 'Ça va très bien.' }] } }] })
+    }
+    throw new Error('URL inattendue : ' + u)
+  }
+  const localCalls = []
+  const t = new Transcriber({
+    mode: 'auto',
+    groqKey: 'gsk-test',
+    geminiKey: 'gem-test',
+    language: 'auto',
+    fetchImpl,
+    localTranscribe: async (pcm, opts) => {
+      localCalls.push(opts)
+      return 'texte hors ligne'
+    },
+  })
+  assert.equal(t.language, 'fr')
+  assert.deepEqual(t.providers(), ['groq', 'gemini', 'local'], 'Groq puis Gemini, le hors ligne en dernier recours')
+  assert.equal(t.providers()[0], 'groq')
+
+  // 1) Groq répond (multipart wav + modèle + langue forcée)
+  const text = await t.transcribe(loudPcm())
+  assert.equal(text, 'Bonjour, ça va ?')
+  assert.equal(t.provider, 'groq')
+  assert.equal(calls[0].url, 'https://api.groq.com/openai/v1/audio/transcriptions')
+  assert.equal(calls[0].init.headers.Authorization, 'Bearer gsk-test')
+  assert.equal(calls[0].init.body.get('model'), 'whisper-large-v3-turbo')
+  assert.equal(calls[0].init.body.get('language'), 'fr')
+  const wav = Buffer.from(await calls[0].init.body.get('file').arrayBuffer())
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF', 'audio envoyé en WAV 16 kHz')
+
+  // 2) Quota Groq (429) : bascule immédiate sur Gemini dans le même appel
+  groqStatus = 429
+  const text2 = await t.transcribe(loudPcm())
+  assert.equal(text2, 'Ça va très bien.')
+  assert.equal(t.provider, 'gemini')
+  const gem = calls[calls.length - 1]
+  assert.match(gem.url, /gemini-transcribe-1:generateContent$/)
+  assert.equal(gem.init.headers['x-goog-api-key'], 'gem-test')
+  const body = JSON.parse(gem.init.body)
+  assert.equal(body.generationConfig.audioTranscriptionConfig.languageCodes[0], 'fr-FR')
+  assert.equal(body.contents[0].parts[0].inlineData.mimeType, 'audio/wav')
+  const gemWav = Buffer.from(body.contents[0].parts[0].inlineData.data, 'base64')
+  assert.equal(gemWav.toString('ascii', 0, 4), 'RIFF', 'audio envoyé en WAV 16 kHz')
+
+  // 3) Groq est évité pendant 10 min : l'appel suivant va directement à Gemini
+  const before = calls.length
+  assert.equal(await t.transcribe(loudPcm()), 'Ça va très bien.')
+  assert.equal(calls.length, before + 1, 'pas de nouvel essai Groq pendant la mise à l’écart')
+  assert.match(calls[calls.length - 1].url, /gemini-transcribe-1/)
+
+  // 4) Gemini aussi en quota : dernier recours hors ligne
+  geminiStatus = 429
+  assert.equal(await t.transcribe(loudPcm()), 'texte hors ligne')
+  assert.equal(t.provider, 'local')
+  assert.equal(localCalls.length, 1)
+
+  // 5) Silence : rien n'est envoyé
+  const sent = calls.length
+  assert.equal(await t.transcribe(Buffer.alloc(32000)), '')
+  assert.equal(calls.length, sent)
+  assert.equal(localCalls.length, 1)
+
+  // 6) Modes explicites : sans clé, « groq » retombe sur le hors ligne ; « local » ne fait jamais de réseau
+  const onlyGroq = new Transcriber({
+    mode: 'groq',
+    fetchImpl,
+    localTranscribe: async () => 'local',
+  })
+  assert.deepEqual(onlyGroq.providers(), ['local'])
+  assert.equal(await onlyGroq.transcribe(loudPcm()), 'local')
+  const local = new Transcriber({ mode: 'local', localTranscribe: async () => 'hors ligne' })
+  assert.deepEqual(local.providers(), ['local'])
+
+  // 7) mode « api » (ancien NVIDIA) : NVIDIA d'abord, puis secours gratuits (Groq / Gemini déjà en échec) puis local
+  const nvidiaCalls = []
+  const withNvidia = new Transcriber({
+    mode: 'api',
+    model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
+    groqKey: 'gsk-test',
+    geminiKey: 'gem-test',
+    fetchImpl,
+    client: {
+      configured: true,
+      chat: async (args) => {
+        nvidiaCalls.push(args)
+        return { text: 'Bonjour depuis NVIDIA.' }
+      },
+    },
+    localTranscribe: async () => 'local',
+  })
+  assert.deepEqual(withNvidia.providers(), ['nvidia', 'groq', 'gemini', 'local'], 'NVIDIA d’abord, puis les secours gratuits, puis local')
+  assert.equal(await withNvidia.transcribe(loudPcm()), 'Bonjour depuis NVIDIA.')
+  assert.equal(nvidiaCalls[0].model, 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning', 'modèle audio NVIDIA choisi')
+  assert.equal(nvidiaCalls[0].messages[1].content[1].type, 'audio_url')
+})
+
+await test('Reconnaissance vocale : fonctions Groq / Gemini directes (nettoyage, erreurs)', async () => {
+  // Groq : réponse JSON { text } nettoyée ; erreur HTTP claire avec statut
+  const ok = await groqTranscribe(loudPcm(), {
+    apiKey: 'gsk-test',
+    fetchImpl: async () => jsonRes({ text: ' [Musique] Tu peux répéter ? ' }),
+  })
+  assert.equal(ok, 'Tu peux répéter ?')
+  await assert.rejects(
+    () => groqTranscribe(loudPcm(), { apiKey: 'gsk-test', fetchImpl: async () => jsonRes({ error: { message: 'quota' } }, 429) }),
+    (err) => err.status === 429 && /Groq/.test(err.message),
+  )
+  await assert.rejects(() => groqTranscribe(loudPcm(), { apiKey: '' }), (err) => err.kind === 'config')
+
+  // Gemini : texte des « parts » (hors pensées), langue BCP-47, erreur claire
+  const gm = await geminiTranscribe(loudPcm(), {
+    apiKey: 'gem-test',
+    language: 'fr',
+    fetchImpl: async () =>
+      jsonRes({ candidates: [{ content: { parts: [{ thought: true, text: 'réflexion' }, { text: 'Oui, ça marche.' }] } }] }),
+  })
+  assert.equal(gm, 'Oui, ça marche.')
+  await assert.rejects(
+    () => geminiTranscribe(loudPcm(), { apiKey: 'gem-test', fetchImpl: async () => jsonRes({ error: { code: 429, message: 'quota' } }, 429) }),
+    (err) => err.status === 429 && /Gemini/.test(err.message),
+  )
+  await assert.rejects(() => geminiTranscribe(loudPcm(), { apiKey: '' }), (err) => err.kind === 'config')
+  assert.equal(await geminiTranscribe(Buffer.alloc(0), { apiKey: 'gem-test' }), '')
+})
+
+await test('IA des appels : Z.ai GLM Flash en streaming (réflexion coupée) et routage par préfixe', async () => {
+  const seen = []
+  const zaiFetch = async (url, init = {}) => {
+    seen.push({ url: String(url), init, body: JSON.parse(init.body) })
+    return sseRes([
+      'data: {"choices":[{"delta":{"content":"Bonjour"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":", ça va ?"}}],"model":"glm-4.7-flash"}\n\n',
+      'data: [DONE]\n\n',
+    ])
+  }
+  const zai = new OpenAiCompatClient({
+    name: 'Z.ai',
+    apiKey: 'zai-test',
+    keyName: 'ZAI_API_KEY',
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    extraBody: (m, r) => ({ thinking: { type: r ? 'enabled' : 'disabled' } }),
+    fetchImpl: zaiFetch,
+  })
+  assert.equal(zai.configured, true)
+  const deltas = []
+  const res = await zai.chat({
+    model: 'zai/glm-4.7-flash',
+    messages: [
+      { role: 'system', content: 'Tu es au téléphone.' },
+      { role: 'user', content: 'Salut' },
+    ],
+    maxTokens: 120,
+    temperature: 1.4,
+    onDelta: (d) => deltas.push(d),
+    retries: 1,
+    timeoutMs: 5000,
+  })
+  assert.deepEqual(deltas, ['Bonjour', ', ça va ?'], 'les morceaux arrivent en flux, prêts pour la voix')
+  assert.equal(res.text, 'Bonjour, ça va ?')
+  const req = seen[0]
+  assert.equal(req.url, 'https://api.z.ai/api/paas/v4/chat/completions')
+  assert.equal(req.init.headers.Authorization, 'Bearer zai-test')
+  assert.equal(req.body.model, 'glm-4.7-flash', 'préfixe zai/ retiré')
+  assert.equal(req.body.stream, true)
+  assert.deepEqual(req.body.thinking, { type: 'disabled' }, 'réflexion coupée pour répondre vite')
+  assert.equal(req.body.temperature, 1, 'température bornée à 1 pour Z.ai')
+  assert.equal(req.body.max_tokens, 120)
+
+  // Balises de réflexion coupées entre deux morceaux : jamais envoyées à la voix
+  const open = '<' + 'think' + '>'
+  const close = '<' + '/think' + '>'
+  const thinkFetch = async () =>
+    sseRes([
+      `data: {"choices":[{"delta":{"content":"${open}je réflé"}}]}\n\n`,
+      `data: {"choices":[{"delta":{"content":"chis${close}Oui."}}]}\n\n`,
+      'data: [DONE]\n\n',
+    ])
+  const zaiThink = new OpenAiCompatClient({ name: 'Z.ai', apiKey: 'k', baseUrl: 'https://api.z.ai/api/paas/v4', fetchImpl: thinkFetch })
+  const said = []
+  const res2 = await zaiThink.chat({
+    model: 'zai/glm-4.5-flash',
+    messages: [{ role: 'user', content: 'x' }],
+    onDelta: (d) => said.push(d),
+    retries: 1,
+  })
+  assert.deepEqual(said, ['Oui.'])
+  assert.equal(res2.text, 'Oui.')
+
+  // Erreur HTTP : message clair + statut ; clé absente : erreur de configuration sans réseau
+  const zaiBad = new OpenAiCompatClient({
+    name: 'Z.ai',
+    apiKey: 'k',
+    baseUrl: 'https://api.z.ai/api/paas/v4',
+    fetchImpl: async () => jsonRes({ error: { code: '1302', message: 'Rate limit reached' } }, 429),
+  })
+  await assert.rejects(
+    () => zaiBad.chat({ model: 'zai/glm-4.7-flash', messages: [{ role: 'user', content: 'x' }], retries: 1 }),
+    (err) => err.status === 429 && /Z\.ai/.test(err.message),
+  )
+  let called = false
+  const zaiNoKey = new OpenAiCompatClient({
+    name: 'Z.ai',
+    apiKey: '',
+    keyName: 'ZAI_API_KEY',
+    baseUrl: 'https://x',
+    fetchImpl: async () => {
+      called = true
+      return jsonRes({})
+    },
+  })
+  await assert.rejects(
+    () => zaiNoKey.chat({ model: 'zai/glm-4.7-flash', messages: [] }),
+    (err) => err.kind === 'config' && /ZAI_API_KEY/.test(err.message),
+  )
+  assert.equal(called, false)
+
+  // Gemini : flux SSE (clé dans x-goog-api-key, consignes système à part, rôles user/model)
+  const gemSeen = []
+  const gemini = new GeminiClient({
+    apiKey: 'gem-test',
+    fetchImpl: async (url, init = {}) => {
+      gemSeen.push({ url: String(url), init, body: JSON.parse(init.body) })
+      if (String(url).includes('streamGenerateContent?alt=sse')) {
+        return sseRes([
+          'data: {"candidates":[{"content":{"parts":[{"text":"Oui"}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":", bien sûr."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":3,"totalTokenCount":13},"modelVersion":"gemini-3.5-flash-lite"}\n\n',
+        ])
+      }
+      return jsonRes({ candidates: [{ content: { parts: [{ text: 'Réponse complète.' }] } }], modelVersion: 'gemini-3.5-flash-lite' })
+    },
+  })
+  const gemDeltas = []
+  const gr = await gemini.chat({
+    model: 'gemini/gemini-3.5-flash-lite',
+    messages: [
+      { role: 'system', content: 'Consignes.' },
+      { role: 'user', content: 'Salut' },
+      { role: 'assistant', content: 'Coucou' },
+      { role: 'user', content: 'Ça va ?' },
+    ],
+    onDelta: (d) => gemDeltas.push(d),
+    retries: 1,
+  })
+  assert.deepEqual(gemDeltas, ['Oui', ', bien sûr.'])
+  assert.equal(gr.text, 'Oui, bien sûr.')
+  assert.equal(gr.usage.total_tokens, 13)
+  assert.equal(gemSeen[0].url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse')
+  assert.equal(gemSeen[0].init.headers['x-goog-api-key'], 'gem-test')
+  assert.equal(gemSeen[0].body.systemInstruction.parts[0].text, 'Consignes.')
+  assert.deepEqual(gemSeen[0].body.contents.map((c) => c.role), ['user', 'model', 'user'])
+  assert.equal(gemSeen[0].body.contents[0].parts[0].text, 'Salut')
+  const g2 = await gemini.chat({ model: 'gemini/gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'Bonjour' }], retries: 1 })
+  assert.equal(g2.text, 'Réponse complète.')
+  assert.match(gemSeen[1].url, /:generateContent$/)
+
+  // Routeur : préfixe → fournisseur ; sans préfixe → NVIDIA comme avant
+  assert.equal(callProvider('zai/glm-4.7-flash'), 'zai')
+  assert.equal(callProvider('groq/openai/gpt-oss-20b'), 'groq')
+  assert.equal(callProvider('gemini/gemini-3.5-flash-lite'), 'gemini')
+  assert.equal(callProvider('nvidia/nemotron-3.5-lightning-30b-a3b'), 'nvidia')
+  assert.equal(callProvider('meta/llama-3.3-70b-instruct'), 'nvidia')
+  assert.equal(callModelId('gemini/gemini-3.5-flash-lite'), 'gemini-3.5-flash-lite')
+  assert.equal(callModelId('groq/openai/gpt-oss-20b'), 'openai/gpt-oss-20b')
+  assert.equal(callModelId('nvidia/nemotron-3.5-lightning-30b-a3b'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
+  const nvCalls = []
+  const nv = {
+    configured: true,
+    chat: async (opts) => {
+      nvCalls.push(opts)
+      return { text: 'via nvidia' }
+    },
+  }
+  const router = new CallAiClient({ nvidia: nv, zai, groq: null, gemini })
+  assert.equal(router.can('zai/glm-4.7-flash'), true)
+  assert.equal(router.can('groq/openai/gpt-20b'), false, 'pas de clé Groq')
+  assert.equal(router.can('nvidia/nemotron-3.5-lightning-30b-a3b'), true)
+  assert.equal(router.configured, true)
+  const nr = await router.chat({ model: 'meta/llama-3.3-70b-instruct', messages: [{ role: 'user', content: 'x' }] })
+  assert.equal(nr.text, 'via nvidia')
+  assert.equal(nvCalls[0].model, 'meta/llama-3.3-70b-instruct', 'modèle NVIDIA inchangé')
+  const zr = await router.chat({ model: 'zai/glm-4.7-flash', messages: [{ role: 'user', content: 'x' }], onDelta: () => {}, retries: 1 })
+  assert.equal(zr.text, 'Bonjour, ça va ?', 'le routeur envoie zai/… à Z.ai')
+  const noKeys = new CallAiClient({})
+  assert.equal(noKeys.configured, false)
+  await assert.rejects(() => noKeys.chat({ model: 'zai/glm-4.7-flash', messages: [] }), (err) => err.kind === 'config')
+})
+
+await test('Appel sans NVIDIA : Z.ai refusé → Gemini Flash-Lite prend le relais via le routeur', async () => {
+  const settings = new Settings({ get: () => null, set: () => {}, kind: 'test' })
+  const zaiCalls = []
+  const gemCalls = []
+  let nvidiaCalled = 0
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes('api.z.ai')) {
+      zaiCalls.push(JSON.parse(init.body))
+      return jsonRes({ error: { code: '1302', message: 'Rate limit reached' } }, 429)
+    }
+    if (u.includes('generativelanguage.googleapis.com')) {
+      gemCalls.push(JSON.parse(init.body))
+      return sseRes(['data: {"candidates":[{"content":{"parts":[{"text":"Oui, ça va !"}]},"finishReason":"STOP"}]}\n\n'])
+    }
+    throw new Error('URL inattendue : ' + u)
+  }
+  const router = new CallAiClient({
+    nvidia: {
+      configured: true,
+      chat: async () => {
+        nvidiaCalled++
+        return { text: 'jamais' }
+      },
+    },
+    zai: new OpenAiCompatClient({ name: 'Z.ai', apiKey: 'z', baseUrl: 'https://api.z.ai/api/paas/v4', fetchImpl }),
+    gemini: new GeminiClient({ apiKey: 'g', fetchImpl }),
+    log: silent,
+  })
+  const dialog = new CallDialog({
+    client: router,
+    settings,
+    ownerName: 'Alex',
+    peerName: 'Bob',
+    direction: 'incoming',
+    language: 'fr',
+    model: 'zai/glm-4.7-flash',
+    fallbackModel: 'nvidia/nemotron-3-ultra-550b-a55b',
+    altModel: 'gemini/gemini-3.5-flash-lite',
+    hedgeMs: 50,
+    callTimeoutMs: 5000,
+    log: silent,
+  })
+  const said = []
+  const reply = await dialog.respond('Ça va ?', { onSentence: (s) => said.push(s) })
+  assert.equal(reply, 'Oui, ça va !')
+  assert.deepEqual(said, ['Oui,', 'ça va !'], 'la voix démarre dès la première virgule')
+  assert.equal(zaiCalls.length, 1)
+  assert.equal(zaiCalls[0].model, 'glm-4.7-flash')
+  assert.equal(gemCalls.length, 1, 'Gemini Flash-Lite prend le relais')
+  assert.equal(nvidiaCalled, 0, 'NVIDIA jamais appelé pour un appel vocal')
 })
 
 await test('Client NVIDIA : annulation d’un flux (barge-in) et absence de nouvelles tentatives pour les appels', async () => {
@@ -1010,7 +1397,7 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   // .modelappel : modèle rapide des appels
   await up(incoming(self, '.modelappel', { fromMe: true }))
   assert.match(last(), /Modèle des appels vocaux/)
-  assert.match(last(), /nemotron-3\.5-lightning-30b-a3b/)
+  assert.match(last(), /glm-4\.7-flash/)
   await up(incoming(self, '.modelappel google\/gemma-3-4b-it', { fromMe: true }))
   assert.equal(settings.get('callModel'), 'google/gemma-3-4b-it')
   assert.match(last(), /google\/gemma-3-4b-it/)

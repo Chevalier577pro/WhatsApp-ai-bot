@@ -1,7 +1,7 @@
 import { config } from './config.js'
 import { DEFAULT_VOICE } from './voice/voices.js'
 
-const DEFAULTS_VERSION = 4
+const DEFAULTS_VERSION = 5
 // Anciennes valeurs par défaut : mises à jour une seule fois, sans toucher aux choix explicites.
 const LEGACY_DEFAULTS = {
   model: 'nvidia/nemotron-3-ultra-550b-a55b',
@@ -13,6 +13,11 @@ const LEGACY_DEFAULTS = {
 const LEGACY_DEFAULTS_V2 = {
   model: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
   visionModel: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+}
+
+// Ancien modèle d'appel par défaut (v4, NVIDIA) remplacé en v5 par Z.ai GLM Flash (gratuit, sans NVIDIA)
+const LEGACY_DEFAULTS_V4 = {
+  callModel: 'nvidia/nemotron-3.5-lightning-30b-a3b',
 }
 
 export const DEFAULT_SETTINGS = () => ({
@@ -40,7 +45,7 @@ export const DEFAULT_SETTINGS = () => ({
   publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion
   voice: DEFAULT_VOICE, // voix de l'IA au téléphone (femme, homme, alien, robot…)
   callLanguage: config.voice?.language || 'fr', // langue parlée pendant les appels (fr par défaut : whisper se trompait en auto)
-  callModel: config.voice?.model || '', // modèle rapide des appels ('' = même modèle que le chat)
+  callModel: config.voice?.model || 'zai/glm-4.7-flash', // modèle rapide des appels ('' = même modèle que le chat)
   callSilenceMs: config.voice?.silenceMs || 600, // silence qui marque la fin d'une phrase au téléphone
   callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
   callBargeIn: true, // on peut couper la parole à l'IA pendant qu'elle parle
@@ -104,6 +109,13 @@ export class Settings {
     // v4 : transcription forcée en français (l'auto-détection whisper confondait les phrases courtes avec du turc)
     if ((saved.defaultsVersion ?? 0) < 4 && (!saved.callLanguage || saved.callLanguage === 'auto')) {
       this.data.callLanguage = 'fr'
+    }
+    // v5 : appels vocaux 100 % gratuits sans NVIDIA (IA Z.ai GLM Flash, écoute Groq / Gemini)
+    if ((saved.defaultsVersion ?? 0) < 5) {
+      // '' = ancien « comme le chat » (NVIDIA) : on l'envoie aussi vers le modèle d'appel gratuit
+      if (saved.callModel === undefined || saved.callModel === '' || saved.callModel === LEGACY_DEFAULTS_V4.callModel) {
+        this.data.callModel = d.callModel
+      }
     }
     this.data.defaultsVersion = DEFAULTS_VERSION
     if (Object.keys(saved).length) this.save()

@@ -52,6 +52,10 @@ jobs:
           # ── Secrets (Settings → Secrets and variables → Actions → Secrets) ──
           SESSION_ID: ${{ secrets.SESSION_ID }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # Appels vocaux gratuits sans NVIDIA (clés gratuites, sans carte bancaire)
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           MONGODB_URI: ${{ secrets.MONGODB_URI }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
           # ── Réglages : secret OU variable, au choix (tout est facultatif) ──
@@ -83,7 +87,12 @@ jobs:
           VOICE_WHISPER_MODEL: ${{ vars.VOICE_WHISPER_MODEL }}
           VOICE_LANGUAGE: ${{ vars.VOICE_LANGUAGE }}
           VOICE_STT_MODEL: ${{ vars.VOICE_STT_MODEL }}
+          VOICE_GEMINI_STT_MODEL: ${{ vars.VOICE_GEMINI_STT_MODEL }}
           VOICE_CALL_MODEL: ${{ vars.VOICE_CALL_MODEL }}
+          VOICE_CALL_BACKUP_MODEL: ${{ vars.VOICE_CALL_BACKUP_MODEL }}
+          ZAI_BASE_URL: ${{ vars.ZAI_BASE_URL }}
+          GROQ_BASE_URL: ${{ vars.GROQ_BASE_URL }}
+          GEMINI_BASE_URL: ${{ vars.GEMINI_BASE_URL }}
           CALL_SILENCE_MS: ${{ vars.CALL_SILENCE_MS }}
           CALL_RING_TIMEOUT: ${{ vars.CALL_RING_TIMEOUT }}
           CALL_MAX_MINUTES: ${{ vars.CALL_MAX_MINUTES }}

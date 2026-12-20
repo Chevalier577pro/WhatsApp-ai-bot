@@ -3,7 +3,7 @@
  *  - répond automatiquement aux appels entrants des discussions où .autoaicall est activé ;
  *  - passe des appels (.aicall) et fait parler l'IA (voix choisie dans les réglages) ;
  *  - l'IA écoute, comprend, répond en flux et se tait quand on lui coupe la parole.
- * Tout fonctionne sans service payant : voix Piper + reconnaissance whisper.cpp hors ligne.
+ * Tout fonctionne sans service payant : voix Piper + écoute gratuite (Groq / Gemini, ou whisper.cpp hors ligne).
  */
 import { EventEmitter } from 'node:events'
 import { jidToNumber } from '../utils/phone.js'
@@ -168,9 +168,15 @@ export class CallService extends EventEmitter {
     this.active = new Map() // id -> { id, call, media, session, chat, jid, originChat, peerName, direction, transcript, … }
     this.tts = new LocalTTS({ log, ffmpegPath: config?.media?.ffmpegPath })
     this.transcriber = new Transcriber({
-      mode: this.vc.stt || 'local',
-      client,
-      model: this.vc.sttModel || '',
+      mode: this.vc.stt || 'auto',
+      client, // NvidiaClient du chat (ancien mode « api » uniquement)
+      model: this.vc.nvidiaSttModel || '',
+      groqKey: this.vc.groqApiKey || '',
+      groqModel: this.vc.sttModel || 'whisper-large-v3-turbo',
+      groqBaseUrl: this.vc.groqBaseUrl || undefined,
+      geminiKey: this.vc.geminiApiKey || '',
+      geminiModel: this.vc.geminiSttModel || 'gemini-transcribe-1',
+      geminiBaseUrl: this.vc.geminiBaseUrl || undefined,
       whisperModel: this.vc.whisperModel || 'base',
       language: settings?.get?.('callLanguage') || 'fr',
       log,
@@ -240,7 +246,8 @@ export class CallService extends EventEmitter {
       const preset = voicePreset(this.settings?.get?.('voice') || 'femme')
       const log = silent ? null : this.log
       const jobs = [ensurePiper({ log }), ensureVoiceModel(preset.model, { log })]
-      jobs.push(ensureWhisper({ log }), ensureWhisperModel(this.vc.whisperModel || 'base', { log }))
+      // whisper.cpp hors ligne ne sert que si aucun service cloud gratuit n'est configuré : inutile de le télécharger sinon
+      if (!this.transcriber.providers().some((p) => p !== 'local')) jobs.push(ensureWhisper({ log }), ensureWhisperModel(this.vc.whisperModel || 'base', { log }))
       await Promise.all(jobs)
       this._prepared = true
       this.emit('prepared')
@@ -261,7 +268,8 @@ export class CallService extends EventEmitter {
           await this.tts.synthesize('Allô ?', voice)
           await this.tts.synthesize('Allô, bonjour !', voice)
         } catch {}
-        this.log?.info?.('📞 Voix et reconnaissance vocale prêtes (hors ligne).')
+        const stt = this.transcriber.mode === 'local' ? 'whisper.cpp hors ligne' : `écoute ${this.transcriber.providers().join(' → ')}`
+        this.log?.info?.(`📞 Voix et reconnaissance vocale prêtes (${stt}).`)
       })
       .catch((err) => this.log?.warn?.({ err: err?.message }, 'Préparation des outils vocaux impossible'))
   }
@@ -471,6 +479,9 @@ export class CallService extends EventEmitter {
       language: this.settings.get('callLanguage') || 'fr',
       model: this.settings.get('callModel') || '',
       fallbackModel: this.settings.get('model') || '',
+      altModel: this.vc.backupModel || undefined, // secours rapide gratuit (Gemini Flash-Lite par défaut)
+      // Si aucune clé gratuite (Z.ai / Gemini) n'est configurée, on retrouve les anciens modèles rapides NVIDIA
+      extraModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
       log: this.log,
     })
     const session = new CallSession({
