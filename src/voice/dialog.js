@@ -97,6 +97,9 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
 
 const MODEL_ERRORS = new Set([400, 403, 404, 410, 422])
 
+/** Durée pendant laquelle un modèle saturé (429 : quota / trop de requêtes) n'est plus retenté. */
+export const RATE_COOLDOWN_MS = 90_000
+
 /** Modèle de secours rapide si le modèle d'appel (ex : Z.ai) est indisponible ou saturé : Gemini Flash-Lite gratuit. */
 export const CALL_BACKUP_MODEL = 'gemini/gemini-3.5-flash-lite'
 
@@ -120,6 +123,8 @@ export class CallDialog {
     this.altModelOverride = altModel
     this.modelBroken = false // au moins le modèle rapide a été refusé pendant cet appel
     this.brokenModels = new Set() // modèles en erreur (403 / 404 / 400…) : plus réessayés pendant l'appel
+    this.cooling = new Map() // modèle saturé (429) -> instant (ms) jusqu'auquel on l'ignore
+    this.rateHits = new Map() // modèle -> nombre de 429 pendant cet appel (pour espacer de plus en plus)
     this.hedgeMs = hedgeMs // délai avant de lancer le modèle principal en parallèle
     this.callTimeoutMs = callTimeoutMs
     this.log = log
@@ -216,11 +221,14 @@ export class CallDialog {
 
     // Ordre : modèle rapide des appels (ex : Z.ai GLM Flash), secours rapide gratuit (ex : Gemini Flash-Lite),
     // autres secours (anciens modèles rapides NVIDIA), puis modèle principal du chat.
-    // Un modèle qui a répondu « inaccessible » n'est plus retenté pendant le reste de l'appel.
+    // Un modèle qui a répondu « inaccessible » (403, 404…) n'est plus retenté pendant le reste de l'appel ;
+    // un modèle saturé (429) est mis de côté un moment (de plus en plus longtemps) pour ne pas perdre une seconde à chaque tour.
     const allModels = [...new Set([this.model, this.altModel, ...this.extraModels, this.fallbackModel].filter(Boolean))]
-    let models = allModels.filter((m) => !this.brokenModels.has(m))
+    const now = Date.now()
+    let models = allModels.filter((m) => !this.brokenModels.has(m) && (this.cooling.get(m) || 0) <= now)
     if (!models.length) {
       this.brokenModels.clear()
+      this.cooling.clear()
       models = allModels
     }
     const attempts = new Map() // id -> { id, model, role, ctl, done }
@@ -326,7 +334,16 @@ export class CallDialog {
           if (signal?.aborted) return end(settle.reject, err)
           if (winnerId === id) return end(settle.reject, err)
           if (winnerId) return // un autre modèle a gagné : erreur de l'annulé, sans importance
-          if (isModelError(err)) {
+          if (Number(err?.status) === 429) {
+            // Service saturé (quota gratuit atteint ou trop de requêtes) : on l'écarte au lieu de
+            // retenter à chaque tour et de faire attendre l'interlocuteur.
+            const hits = (this.rateHits.get(model) || 0) + 1
+            this.rateHits.set(model, hits)
+            const cooldownMs = Math.min(10 * 60_000, RATE_COOLDOWN_MS * 2 ** (hits - 1))
+            this.cooling.set(model, Date.now() + cooldownMs)
+            if (role === 'fast') this.modelBroken = true
+            this.log?.warn?.({ model, cooldownMs, err: err?.message }, 'Modèle d’appel saturé (429) : écarté pour un moment')
+          } else if (isModelError(err)) {
             this.brokenModels.add(model)
             if (role === 'fast') this.modelBroken = true
             this.log?.warn?.({ model, err: err?.message }, 'Modèle d’appel indisponible : bascule sur un autre modèle')

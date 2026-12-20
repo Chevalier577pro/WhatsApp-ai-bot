@@ -11,6 +11,8 @@
  *
  * Clés : ZAI_API_KEY, GEMINI_API_KEY, GROQ_API_KEY (gratuites, sans carte bancaire).
  * Z.ai et Groq sont compatibles OpenAI ; Gemini utilise son API generateContent / SSE.
+ * La « réflexion » des modèles est coupée (Z.ai « thinking: disabled », Gemini « thinkingLevel:
+ * minimal », Groq « reasoning_effort: low ») : c'est elle qui ajoutait une seconde de silence.
  */
 import { AIError, cleanOutput } from '../ai/nvidia.js'
 
@@ -323,6 +325,18 @@ export class OpenAiCompatClient {
   }
 }
 
+/**
+ * Réglage de la « réflexion » Gemini : coupée au minimum, car au téléphone chaque jeton de
+ * raisonnement s'ajoute au silence avant la première phrase (et mange le quota de sortie).
+ * Gemini 3.5 Flash-Lite refuse « thinkingBudget: 0 » (400) : « minimal » est son niveau le plus bas.
+ */
+export function geminiThinking(model) {
+  const id = String(model || '').toLowerCase()
+  if (/flash-lite/.test(id)) return { thinkingLevel: 'minimal' }
+  if (/gemini-[3-9]/.test(id)) return { thinkingBudget: 0 }
+  return null
+}
+
 /** Client Google Gemini (API generateContent, flux SSE avec ?alt=sse). */
 export class GeminiClient {
   constructor({ apiKey, keyName = 'GEMINI_API_KEY', baseUrl = GEMINI_DEFAULT_URL, log = null, fetchImpl } = {}) {
@@ -376,12 +390,14 @@ export class GeminiClient {
     const id = callModelId(model)
     const streaming = typeof onDelta === 'function'
     const { contents, systemInstruction } = this.#convert(messages)
+    const thinking = geminiThinking(id)
     const body = {
       contents,
       ...(systemInstruction ? { systemInstruction } : {}),
       generationConfig: {
         temperature: Math.max(0, Math.min(2, Number.isFinite(Number(temperature)) ? Number(temperature) : 0.8)),
         maxOutputTokens: Math.max(16, Math.floor(Number(maxTokens) || 160)),
+        ...(thinking ? { thinkingConfig: thinking } : {}),
       },
     }
     const path = `/models/${encodeURIComponent(id)}:${streaming ? 'streamGenerateContent?alt=sse' : 'generateContent'}`
@@ -594,6 +610,8 @@ export function createCallAiClient({ config, nvidia = null, log = null, fetchImp
     apiKey: v.groqApiKey || '',
     keyName: 'GROQ_API_KEY',
     baseUrl: v.groqBaseUrl || GROQ_DEFAULT_URL,
+    // GPT-OSS « réfléchit » par défaut : au téléphone, on garde le minimum pour parler vite
+    extraBody: (model) => (/gpt-oss/i.test(model) ? { reasoning_effort: 'low' } : {}),
     log,
     fetchImpl,
   })

@@ -27,7 +27,7 @@ import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
 import { NvidiaClient } from '../src/ai/nvidia.js'
 import { Transcriber, geminiTranscribe, groqTranscribe, sttLanguage, whisperArgs } from '../src/voice/stt.js'
-import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelChain, callModelId, callProvider } from '../src/voice/callai.js'
+import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelChain, callModelId, callProvider, createCallAiClient, geminiThinking } from '../src/voice/callai.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
 import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
@@ -1127,6 +1127,13 @@ await test('IA des appels : Z.ai GLM Flash en streaming (réflexion coupée) et 
   const g2 = await gemini.chat({ model: 'gemini/gemini-3.5-flash-lite', messages: [{ role: 'user', content: 'Bonjour' }], retries: 1 })
   assert.equal(g2.text, 'Réponse complète.')
   assert.match(gemSeen[1].url, /:generateContent$/)
+  assert.deepEqual(
+    gemSeen[0].body.generationConfig.thinkingConfig,
+    { thinkingLevel: 'minimal' },
+    'réflexion Gemini réduite au minimum : la voix démarre sans attendre',
+  )
+  assert.deepEqual(geminiThinking('gemini-3.5-flash'), { thinkingBudget: 0 })
+  assert.equal(geminiThinking('gemini-2.5-flash'), null, 'les anciens modèles n’ont pas de réglage de réflexion')
 
   // Routeur : préfixe → fournisseur ; sans préfixe → NVIDIA comme avant
   assert.equal(callProvider('zai/glm-4.7-flash'), 'zai')
@@ -1158,6 +1165,20 @@ await test('IA des appels : Z.ai GLM Flash en streaming (réflexion coupée) et 
   const noKeys = new CallAiClient({})
   assert.equal(noKeys.configured, false)
   await assert.rejects(() => noKeys.chat({ model: 'zai/glm-4.7-flash', messages: [] }), (err) => err.kind === 'config')
+
+  // Groq : la réflexion de GPT-OSS est réduite au minimum pour que la voix parle vite
+  const groqBodies = []
+  const built = createCallAiClient({
+    config: { voice: { groqApiKey: 'gsk-test', zaiApiKey: 'z', geminiApiKey: 'gem' } },
+    fetchImpl: async (url, init = {}) => {
+      groqBodies.push(JSON.parse(init.body))
+      return jsonRes({ choices: [{ message: { content: 'Oui.' } }], model: 'openai/gpt-oss-20b' })
+    },
+  })
+  const gq = await built.chat({ model: 'groq/openai/gpt-oss-20b', messages: [{ role: 'user', content: 'x' }], retries: 1 })
+  assert.equal(gq.text, 'Oui.')
+  assert.equal(groqBodies[0].reasoning_effort, 'low', 'GPT-OSS ne réfléchit pas longtemps au téléphone')
+  assert.equal(groqBodies[0].model, 'openai/gpt-oss-20b')
 
   // Chaîne d'appel adaptée aux clés présentes : un service gratuit non configuré est sauté
   const zaiOnly = new CallAiClient({
@@ -1233,6 +1254,17 @@ await test('Appel sans NVIDIA : Z.ai refusé → Gemini Flash-Lite prend le rela
   assert.equal(zaiCalls[0].model, 'glm-4.7-flash')
   assert.equal(gemCalls.length, 1, 'Gemini Flash-Lite prend le relais')
   assert.equal(nvidiaCalled, 0, 'NVIDIA jamais appelé pour un appel vocal')
+  assert.ok(dialog.cooling.has('zai/glm-4.7-flash'), 'Z.ai saturé est mis de côté')
+  assert.equal(dialog.modelBroken, true)
+
+  // Tour suivant : Z.ai (429) n'est pas retenté, Gemini répond directement (pas de seconde d'attente)
+  const said2 = []
+  const reply2 = await dialog.respond('Et toi ?', { onSentence: (s) => said2.push(s) })
+  assert.equal(reply2, 'Oui, ça va !')
+  assert.deepEqual(said2, ['Oui,', 'ça va !'])
+  assert.equal(zaiCalls.length, 1, 'un modèle saturé n’est pas réessayé à chaque tour')
+  assert.equal(gemCalls.length, 2, 'Gemini enchaîne sans repasser par Z.ai')
+  assert.equal(nvidiaCalled, 0)
 })
 
 await test('Client NVIDIA : annulation d’un flux (barge-in) et absence de nouvelles tentatives pour les appels', async () => {
