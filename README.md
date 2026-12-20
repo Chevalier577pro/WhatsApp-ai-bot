@@ -211,9 +211,9 @@ Le bot passe et répond à de **vrais appels vocaux WhatsApp** (pas de lien, pas
 
 **Comment ça marche ?**
 - **Voix** (`.voix`) : `Femme` (défaut), `Homme`, `Femme 2 (douce)`, `Homme 2 (grave)`, `Alien`, `Robot`, `Chipmunk` (voix aiguë) et `Démon` — toutes en français, synthèse **Piper** 100 % locale et gratuite. Les voix à effet (alien, robot…) passent par ffmpeg avec un repli JavaScript si ffmpeg n'est pas installé.
-- **Écoute** : reconnaissance vocale **whisper.cpp** locale par défaut (`VOICE_STT=local`) → gratuite, illimitée, sans clé API. `VOICE_STT=api` tente le modèle audio NVIDIA (si ta clé y a accès) et retombe tout seul sur le local en cas d'erreur ; `VOICE_STT=auto` essaie l'API puis le local.
-- **Réponse rapide** : l'IA répond en flux et parle **phrase par phrase** dès qu'une phrase est prête (comme ChatGPT vocal) ; l'interlocuteur peut l'interrompre en parlant (**barge-in**, `.stop` ou `CALL_MAX_MINUTES` pour couper).
-- **Conversation** : l'IA se souvient de tout l'échange pendant l'appel, dit bonjour en décrochant, et raccroche après 2 min de silence. Un **résumé de l'appel** t'est envoyé dans ta discussion « Moi ».
+- **Écoute** : reconnaissance vocale **whisper.cpp** locale par défaut (`VOICE_STT=local`) → gratuite, illimitée, sans clé API. La langue est **forcée en français** (`VOICE_LANGUAGE=fr`) : la détection automatique confondait les phrases courtes avec du turc ou de l'anglais. `VOICE_STT=api` tente le modèle audio NVIDIA (si ta clé y a accès) et retombe tout seul sur le local en cas d'erreur ; `VOICE_STT=auto` essaie l'API puis le local.
+- **Réponse rapide** : accueil immédiat (« Allô ? ») sans appel au modèle, silence de fin de phrase détecté en **0,6 s**, parole **phrase par phrase** dès la première virgule, et **modèle rapide dédié aux appels** (`VOICE_CALL_MODEL` / `.modelappel`) lancé en parallèle du modèle principal si le rapide tarde plus de 1,2 s — le premier qui répond parle. L'interlocuteur peut couper la parole en parlant (**barge-in**, `.stop` ou `CALL_MAX_MINUTES` pour couper), ce qui arrête aussi la génération.
+- **Conversation** : l'IA se souvient de tout l'échange pendant l'appel, dit bonjour en décrochant (sans le répéter ensuite), et raccroche après 45 s de silence. Un **résumé de l'appel** et sa **transcription** t'est envoyé dans ta discussion « Moi ».
 - **Appels entrants** : `.autoaicall` ne marche que dans une discussion privée (pas dans « Moi » ni dans un groupe) ; les appels de groupe ne sont jamais pris par l'IA. ⚠️ Quand l'IA décroche à ta place, **ton téléphone ne sonne plus** pour cet appel (c'est le bot qui est en ligne). Le bot doit rester connecté pendant l'appel.
 - **Appels sortants** : la personne appelée doit décrocher sur son téléphone (sonnerie max `CALL_RING_TIMEOUT`, 45 s par défaut) ; le premier message te dit si elle a décroché, raccroché ou si elle n'a pas répondu. L'IA ne peut pas appeler « Moi » ni un groupe.
 - **Gratuit à 100 %** : dès que le bot se connecte (en arrière-plan), il télécharge tout seul dans `bin/voice/` Piper, whisper.cpp et les modèles français (~60 Mo par voix, ~60 Mo pour l'écoute `base`) — **1 à 2 min une seule fois** (ensuite c'est réutilisé ; si tu changes de voix, seule la nouvelle voix se télécharge au premier appel avec elle). Ensuite tout tourne en local, sans limite de durée ni de nombre d'appels.
@@ -392,7 +392,7 @@ Bot   : 🎬 [vidéo]                                          ← envoyée par 
 | `YTDLP_PATH` · `FFMPEG_PATH` · `YTDLP_ARGS` | Avancé : chemins perso, options yt-dlp en plus | — |
 | `VOICE_STT` | Écoute des appels : `local` (whisper.cpp hors ligne) · `api` (modèle audio NVIDIA, repli local si erreur) · `auto` | `local` |
 | `VOICE_WHISPER_MODEL` | Modèle whisper.cpp : `tiny` (rapide) · `base` · `small` (plus précis, plus lent) | `base` |
-| `VOICE_LANGUAGE` | Langue parlée aux appels : `auto` (détection) ou `fr`, `en`, `es`… | `auto` |
+| `VOICE_LANGUAGE` | Langue parlée pendant les appels : `fr` (défaut ; transcription forcée en français) ou `en`, `es`… | `fr` |
 | `VOICE_STT_MODEL` | Modèle NVIDIA utilisé avec `VOICE_STT=api/auto` | `NVIDIA_VISION_MODEL` |
 | `CALL_RING_TIMEOUT` · `CALL_MAX_MINUTES` | Durée max de sonnerie d'un appel sortant (s) · durée max d'un appel IA (min) | `45` · `20` |
 

@@ -32,15 +32,28 @@ function isNoise(text) {
   return false
 }
 
+const French = 'fr'
+
+/** Langue de transcription : par défaut le français (whisper « auto » se trompait de langue sur les phrases courtes). */
+export function sttLanguage(language) {
+  const l = String(language ?? '').trim().toLowerCase()
+  return !l || l === 'auto' ? French : l
+}
+
+/** Arguments whisper.cpp : langue forcée (fr par défaut) pour ne plus inventer du turc / de l'anglais. */
+export function whisperArgs({ modelPath, wav, language = 'fr', threads = THREADS }) {
+  return ['-m', modelPath, '-f', wav, '-l', sttLanguage(language), '-t', String(threads), '-nt', '-np', '-sns', '-bs', '1', '-bo', '1']
+}
+
 /** Transcription hors ligne avec whisper.cpp. `pcm` : s16le mono 16 kHz. */
-export async function localTranscribe(pcm, { model = 'base', language = 'auto', log, timeoutMs = 90_000 } = {}) {
+export async function localTranscribe(pcm, { model = 'base', language = 'fr', log, timeoutMs = 90_000 } = {}) {
   if (!pcm?.length) return ''
   const [bin, modelPath] = await Promise.all([ensureWhisper({ log }), ensureWhisperModel(model, { log })])
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wa-stt-'))
   const wav = path.join(dir, 'input.wav')
   try {
     await fsp.writeFile(wav, wavFromPcm(pcm))
-    const args = ['-m', modelPath, '-f', wav, '-l', language || 'auto', '-t', String(THREADS), '-nt', '-np', '-bs', '1', '-bo', '1']
+    const args = whisperArgs({ modelPath, wav, language })
     const res = await runProcess(bin, args, { timeoutMs, maxOutput: 1024 * 1024 })
     if (res.timedOut) throw new Error('Transcription hors ligne trop lente (délai dépassé).')
     if (res.code !== 0) throw new Error(`whisper.cpp a échoué (code ${res.code})`)
@@ -57,11 +70,14 @@ export async function localTranscribe(pcm, { model = 'base', language = 'auto', 
 }
 
 /** Transcription via le modèle audio NVIDIA (chat compatible OpenAI avec audio_url). */
-export async function apiTranscribe(pcm, { client, model, language = '', timeoutMs = 30_000 } = {}) {
+export async function apiTranscribe(pcm, { client, model, language = 'fr', timeoutMs = 30_000 } = {}) {
   if (!client?.chat) throw new Error('Client IA indisponible pour la transcription API.')
   if (!pcm?.length) return ''
   const b64 = wavFromPcm(pcm).toString('base64')
-  const lang = language && language !== 'auto' ? ` La langue parlée est : ${language}.` : ''
+  const lang =
+    sttLanguage(language) === French
+      ? ' La langue parlée est le français : transcris en français, sans traduire.'
+      : ` La langue parlée est : ${sttLanguage(language)}.`
   const res = await client.chat({
     model,
     messages: [
@@ -80,6 +96,9 @@ export async function apiTranscribe(pcm, { client, model, language = '', timeout
     ],
     temperature: 0.1,
     maxTokens: 500,
+    reasoning: false,
+    retries: 1, // pas 6 s de nouvelles tentatives avant de basculer sur whisper.cpp
+    timeoutMs,
   })
   let text = cleanTranscript(res.text)
   text = text.replace(/^\(silence\)$/i, '').trim()
@@ -91,12 +110,12 @@ export async function apiTranscribe(pcm, { client, model, language = '', timeout
  * Le mode « auto » tente l'API puis retombe sur le local.
  */
 export class Transcriber {
-  constructor({ mode = 'local', client = null, model = '', whisperModel = 'base', language = 'auto', log } = {}) {
+  constructor({ mode = 'local', client = null, model = '', whisperModel = 'base', language = 'fr', log } = {}) {
     this.mode = String(mode || 'local').toLowerCase()
     this.client = client
     this.model = model
     this.whisperModel = normalizeWhisperSize(whisperModel)
-    this.language = language
+    this.language = sttLanguage(language)
     this.log = log
     this._apiBrokenUntil = 0
   }
@@ -104,7 +123,7 @@ export class Transcriber {
   async transcribe(pcm) {
     const ms = pcmDurationMs(pcm)
     if (ms < 250) return ''
-    if (!hasSpeech(pcm)) return ''
+    if (!hasSpeech(pcm, { threshold: 0.01 })) return ''
     const wantApi = this.mode === 'api' || this.mode === 'auto'
     if (wantApi && this.client?.configured && Date.now() > this._apiBrokenUntil) {
       try {

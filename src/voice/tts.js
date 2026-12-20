@@ -120,6 +120,182 @@ export function runPiper(bin, modelPath, speaker, text, { timeoutMs = 40_000 } =
   })
 }
 
+const PIPER_SENTENCE_SILENCE = 0.12 // pause entre les phrases d'un même texte (secondes)
+
+/**
+ * Processus Piper persistant : le modèle de voix n'est chargé qu'une fois et chaque phrase
+ * est synthétisée en ~100–400 ms au lieu de ~700 ms (pas de démarrage + chargement ONNX à chaque fois).
+ * Les requêtes sont sérialisées ; Piper écrit le PCM brut sur stdout et « Real-time factor … audio=… sec »
+ * sur stderr quand un texte est terminé.
+ */
+class PiperWorker {
+  constructor({ bin, modelPath, speaker = 0, log }) {
+    this.bin = bin
+    this.modelPath = modelPath
+    this.speaker = Number(speaker) || 0
+    this.log = log
+    this.child = null
+    this.current = null
+    this.jobs = []
+    this.stderrTail = ''
+    this.idleTimer = null
+  }
+
+  get alive() {
+    return !!this.child && this.child.exitCode === null && !this.child.killed
+  }
+
+  #spawn() {
+    const dir = this.bin.replace(/[\\/][^\\/]+$/, '')
+    const args = [
+      '-m', this.modelPath,
+      '-c', `${this.modelPath}.json`,
+      '--output_raw',
+      '--json-input',
+      '--sentence_silence', String(PIPER_SENTENCE_SILENCE),
+      '--espeak_data', `${dir}/espeak-ng-data`,
+    ]
+    if (this.speaker > 0) args.push('-s', String(this.speaker))
+    const child = spawn(this.bin, args, { cwd: dir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
+    this.child = child
+    this.stderrTail = ''
+    child.stdout.on('data', (d) => {
+      const job = this.current
+      if (!job) return
+      job.chunks.push(d)
+      job.size += d.length
+      if (job.size > 32 * 1024 * 1024) {
+        this.#fail(new Error('Audio synthétisé trop long.'))
+        return
+      }
+      // Chaque nouveau morceau repousse le vidage de quelques millisecondes (les tubes stdout et
+      // stderr sont séparés : on attend que stdout se taise après la ligne « Real-time factor »).
+      if (job.rawDone) this.#scheduleFlush(job)
+    })
+    child.stderr.on('data', (d) => {
+      this.stderrTail = (this.stderrTail + d.toString()).slice(-4000)
+      let idx
+      while ((idx = this.stderrTail.search(/Real-time factor:/)) !== -1) {
+        const nl = this.stderrTail.indexOf('\n', idx)
+        if (nl === -1) break // ligne incomplète : on attend le prochain morceau
+        const line = this.stderrTail.slice(idx, nl)
+        this.stderrTail = this.stderrTail.slice(nl + 1)
+        if (/audio=/.test(line)) this.#onRawDone()
+      }
+    })
+    child.stdin.on('error', () => {})
+    child.on('error', (err) => this.#fail(new Error(`Piper n'a pas pu démarrer : ${err.message}`)))
+    child.on('close', (code) => {
+      if (this.child !== child) return
+      this.child = null
+      this.#fail(new Error(`Piper s'est arrêté (code ${code})`))
+    })
+  }
+
+  #onRawDone() {
+    const job = this.current
+    if (!job || job.done || job.rawDone) return
+    job.rawDone = true
+    this.#scheduleFlush(job)
+  }
+
+  /** Laisse aux derniers octets du tube stdout le temps d'arriver avant de rendre la main. */
+  #scheduleFlush(job) {
+    clearTimeout(job.flushTimer)
+    if (!job.maxTimer) {
+      job.maxTimer = setTimeout(() => this.#flush(job), 250)
+      job.maxTimer.unref?.()
+    }
+    job.flushTimer = setTimeout(() => this.#flush(job), 35)
+    job.flushTimer.unref?.()
+  }
+
+  #flush(job) {
+    if (job.done || this.current !== job) return
+    job.done = true
+    clearTimeout(job.timer)
+    clearTimeout(job.flushTimer)
+    clearTimeout(job.maxTimer)
+    this.current = null
+    if (job.chunks.length) job.resolve(Buffer.concat(job.chunks))
+    else job.reject(new Error('Piper n’a produit aucun son.'))
+    this.#pump()
+    this.#touch()
+  }
+
+  synth(text, { timeoutMs = 40_000 } = {}) {
+    return new Promise((resolve, reject) => {
+      const job = {
+        text,
+        chunks: [],
+        size: 0,
+        done: false,
+        rawDone: false,
+        resolve,
+        reject,
+        timer: null,
+        flushTimer: null,
+        maxTimer: null,
+      }
+      job.timer = setTimeout(() => {
+        const err = new Error('La synthèse vocale a mis trop de temps.')
+        err.timeout = true
+        this.#fail(err)
+      }, timeoutMs)
+      job.timer.unref?.()
+      this.jobs.push(job)
+      this.#pump()
+    })
+  }
+
+  #pump() {
+    if (this.current || !this.jobs.length) return
+    try {
+      if (!this.alive) this.#spawn()
+      const job = this.jobs.shift()
+      this.current = job
+      this.child.stdin.write(`${JSON.stringify({ text: job.text })}\n`)
+    } catch (err) {
+      this.#fail(err)
+    }
+  }
+
+  #fail(err) {
+    const child = this.child
+    this.child = null
+    const pending = [this.current, ...this.jobs].filter(Boolean)
+    this.current = null
+    this.jobs = []
+    for (const job of pending) {
+      clearTimeout(job.timer)
+      clearTimeout(job.flushTimer)
+      clearTimeout(job.maxTimer)
+      if (!job.done) {
+        job.done = true
+        job.reject(err)
+      }
+    }
+    try {
+      child?.kill('SIGKILL')
+    } catch {}
+    clearTimeout(this.idleTimer)
+    this.idleTimer = null
+  }
+
+  /** Arrête le processus après une longue inactivité (libère la mémoire). */
+  #touch() {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = setTimeout(() => this.close(), 5 * 60_000)
+    this.idleTimer.unref?.()
+  }
+
+  close() {
+    clearTimeout(this.idleTimer)
+    this.idleTimer = null
+    this.#fail(Object.assign(new Error('Voix arrêtée.'), { kind: 'closed' }))
+  }
+}
+
 /** Classe principale : une voix + un chemin ffmpeg, réutilisables pour plusieurs répliques. */
 export class LocalTTS {
   constructor({ log, ffmpegPath } = {}) {
@@ -127,6 +303,53 @@ export class LocalTTS {
     this.ffmpegConfig = ffmpegPath
     this._ffmpeg = undefined // undefined = pas encore cherché, null = introuvable
     this.cache = new Map() // petites répliques réutilisées (accueil « Allô ? »…) : voix + texte -> PCM
+    this.workers = new Map() // processus Piper persistants (clé : modèle + locuteur), 2 max
+  }
+
+  /** Arrête les processus Piper persistants (extinction du bot). */
+  close() {
+    for (const worker of this.workers.values()) {
+      try {
+        worker.close()
+      } catch {}
+    }
+    this.workers.clear()
+  }
+
+  #workerFor(bin, modelPath, speaker) {
+    const key = `${modelPath}|${Number(speaker) || 0}`
+    let worker = this.workers.get(key)
+    if (worker) {
+      this.workers.delete(key)
+      this.workers.set(key, worker) // remis en tête (LRU)
+      return worker
+    }
+    worker = new PiperWorker({ bin, modelPath, speaker, log: this.log })
+    this.workers.set(key, worker)
+    while (this.workers.size > 2) {
+      const [oldKey, old] = this.workers.entries().next().value
+      this.workers.delete(oldKey)
+      try {
+        old.close()
+      } catch {}
+    }
+    return worker
+  }
+
+  async #synthPart(bin, modelPath, speaker, part, timeoutMs) {
+    const worker = this.#workerFor(bin, modelPath, speaker)
+    try {
+      return await worker.synth(part, { timeoutMs })
+    } catch (err) {
+      // Le processus persistant a eu un souci : on réessaie une fois en ponctuel (runPiper)
+      if (err?.kind !== 'closed') {
+        this.workers.delete(`${modelPath}|${Number(speaker) || 0}`)
+        worker.close()
+      }
+      if (err?.timeout) throw err
+      this.log?.warn?.({ err: err?.message }, 'Synthèse Piper persistante impossible : essai ponctuel')
+      return runPiper(bin, modelPath, speaker, part, { timeoutMs })
+    }
   }
 
   async #ffmpegBin() {
@@ -169,7 +392,7 @@ export class LocalTTS {
     // On fabrique tous les morceaux puis on les assemble, pour appliquer l'effet une seule fois.
     const pieces = []
     for (const part of parts) {
-      pieces.push(await runPiper(bin, modelPath, preset.speaker, part, { timeoutMs }))
+      pieces.push(await this.#synthPart(bin, modelPath, preset.speaker, part, timeoutMs))
     }
     const raw = Buffer.concat(pieces)
     if (!raw.length) return Buffer.alloc(0)

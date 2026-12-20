@@ -172,7 +172,7 @@ export class CallService extends EventEmitter {
       client,
       model: this.vc.sttModel || '',
       whisperModel: this.vc.whisperModel || 'base',
-      language: settings?.get?.('callLanguage') || 'auto',
+      language: settings?.get?.('callLanguage') || 'fr',
       log,
     })
     this.ready = false
@@ -468,7 +468,7 @@ export class CallService extends EventEmitter {
       peerName: spokenName,
       direction,
       timeZone: this.settings.get('timeZone') || this.config?.timeZone || 'Europe/Paris',
-      language: this.settings.get('callLanguage') || 'auto',
+      language: this.settings.get('callLanguage') || 'fr',
       model: this.settings.get('callModel') || '',
       fallbackModel: this.settings.get('model') || '',
       log: this.log,

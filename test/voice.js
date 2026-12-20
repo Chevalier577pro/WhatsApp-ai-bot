@@ -25,6 +25,8 @@ import {
 } from '../src/voice/audio.js'
 import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
+import { NvidiaClient } from '../src/ai/nvidia.js'
+import { Transcriber, sttLanguage, whisperArgs } from '../src/voice/stt.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
 import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
@@ -246,6 +248,7 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
     ownerName: 'Alex',
     model: 'fast/model',
     fallbackModel: 'test/model',
+    altModel: '',
     log: silent,
   })
   const fastSaid = []
@@ -270,8 +273,102 @@ await test('Dialogue : réponse en flux envoyée phrase par phrase et historique
   assert.equal(commaSaid[0], 'Bonjour,', 'la première phrase part dès la virgule')
   assert.equal(commaSaid.join(' '), 'Bonjour, je vais très bien aujourd’hui.')
 
+  // Latence : modèle rapide muet -> le modèle principal est lancé en parallèle et parle le premier
+  const raced = []
+  const signals = {}
+  const raceClient = {
+    chat: (args) => {
+      raced.push(args.model)
+      signals[args.model] = args.signal
+      if (args.model === 'fast/model') {
+        return new Promise((_, reject) => {
+          args.signal.addEventListener('abort', () => reject(Object.assign(new Error('annulé'), { kind: 'aborted' })))
+        })
+      }
+      return new Promise((resolve) => {
+        setTimeout(() => {
+          args.onDelta('Salut, ')
+          args.onDelta('ça va.')
+          resolve({ text: 'Salut, ça va.' })
+        }, 15)
+      })
+    },
+  }
+  const raceDialog = new CallDialog({
+    client: raceClient,
+    settings,
+    ownerName: '',
+    model: 'fast/model',
+    fallbackModel: 'test/model',
+    altModel: '',
+    hedgeMs: 20,
+    log: silent,
+  })
+  const raceSaid = []
+  const raceReply = await raceDialog.respond('Coucou', { onSentence: (s) => raceSaid.push(s) })
+  assert.equal(raceReply, 'Salut, ça va.')
+  assert.deepEqual(raced, ['fast/model', 'test/model'], 'le modèle principal prend le relais quand le rapide se tait')
+  assert.equal(signals['fast/model'].aborted, true, 'le modèle rapide est annulé dès que le principal répond')
+  assert.deepEqual(raceSaid, ['Salut,', 'ça va.'])
+  assert.equal(raceDialog.modelBroken, false, 'un simple retard ne condamne pas le modèle rapide')
+
+  // Chaîne par défaut : modèle d'appel refusé (403) -> modèle de secours rapide (Nano Omni) avant le modèle du chat
+  const chain = []
+  const chainClient = {
+    chat: async (args) => {
+      chain.push(args.model)
+      if (args.model === 'call/model') throw Object.assign(new Error('interdit'), { status: 403 })
+      if (args.model === 'backup/model') {
+        args.onDelta?.('Voilà, ')
+        args.onDelta?.('ça marche.')
+        return { text: 'Voilà, ça marche.' }
+      }
+      throw new Error('le modèle du chat ne doit pas être appelé')
+    },
+  }
+  const chainDialog = new CallDialog({
+    client: chainClient,
+    settings,
+    ownerName: '',
+    model: 'call/model',
+    altModel: 'backup/model',
+    fallbackModel: 'chat/model',
+    log: silent,
+  })
+  assert.equal(await chainDialog.respond('Premier'), 'Voilà, ça marche.')
+  assert.deepEqual(chain, ['call/model', 'backup/model'], 'modèle de secours rapide avant le modèle du chat')
+  assert.deepEqual([...chainDialog.brokenModels], ['call/model'])
+  assert.equal(await chainDialog.respond('Deuxième'), 'Voilà, ça marche.')
+  assert.deepEqual(chain, ['call/model', 'backup/model', 'backup/model'], 'un modèle refusé n’est plus retenté')
+
+  // Barge-in : annuler la requête stoppe la génération et ne laisse pas de tour orphelin
+  const abortController = new AbortController()
+  let sawAbort = false
+  const abortDialog = new CallDialog({
+    client: {
+      chat: (args) =>
+        new Promise((_, reject) => {
+          args.signal.addEventListener('abort', () => {
+            sawAbort = true
+            reject(Object.assign(new Error('annulé'), { kind: 'aborted' }))
+          })
+        }),
+    },
+    settings,
+    ownerName: '',
+    log: silent,
+  })
+  const pending = abortDialog.respond('Attends', { signal: abortController.signal, onSentence: () => {} })
+  setTimeout(() => abortController.abort(), 10)
+  assert.equal(await pending, '')
+  assert.equal(sawAbort, true, 'le signal est transmis au modèle')
+  assert.equal(abortDialog.history.some((m) => m.content === 'Attends'), false, 'tour utilisateur retiré')
+  assert.deepEqual(settings.get('callModel'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
+  assert.equal(settings.get('callLanguage'), 'fr', 'transcription et réponses en français par défaut')
+
   const sys = callSystemPrompt({ settings, ownerName: 'Alex', direction: 'incoming', peerName: 'Bob' })
   assert.match(sys, /c'est toi qui décroches/)
+  assert.match(sys, /déjà dit « Allô \? »/, 'le modèle sait que l’accueil a déjà été dit')
   assert.ok(CallDialog.FALLBACK_LINE.length > 10)
   await kv.close()
 })
@@ -704,6 +801,89 @@ await test('Réglages : transcription activée par défaut', () => {
   assert.equal(d.get('callTranscript'), true)
   assert.equal(d.get('callModel'), 'nvidia/nemotron-3.5-lightning-30b-a3b')
   assert.equal(d.get('callSilenceMs'), 600, 'fin de phrase détectée en 0,6 s')
+})
+
+await test('Transcription : français forcé par défaut (whisper -l fr) et migration des réglages', () => {
+  assert.equal(sttLanguage(), 'fr')
+  assert.equal(sttLanguage('auto'), 'fr', '« auto » est traité comme français')
+  assert.equal(sttLanguage('en'), 'en', 'une langue explicite reste respectée')
+  const args = whisperArgs({ modelPath: 'm.bin', wav: 'a.wav', language: 'auto', threads: 4 })
+  const at = args.indexOf('-l')
+  assert.notEqual(at, -1)
+  assert.equal(args[at + 1], 'fr', 'whisper reçoit -l fr')
+  assert.ok(args.includes('-sns'), 'jetons non parlés supprimés')
+  assert.ok(!args.includes('auto'), 'plus de détection automatique par défaut')
+  assert.equal(whisperArgs({ modelPath: 'm.bin', wav: 'a.wav', language: 'en', threads: 4 })[at + 1], 'en')
+  assert.equal(new Transcriber({ language: 'auto' }).language, 'fr')
+  // Un ancien réglage « auto » migre vers fr ; un choix explicite est conservé
+  const migrated = new Map([['settings', { defaultsVersion: 3, callLanguage: 'auto', model: 'nvidia/nemotron-3-ultra-550b-a55b' }]])
+  const s1 = new Settings({ get: (k) => migrated.get(k), set: (k, v) => migrated.set(k, v), kind: 'memory' })
+  assert.equal(s1.get('callLanguage'), 'fr')
+  assert.equal(s1.get('defaultsVersion'), 4)
+  assert.equal(migrated.get('settings').defaultsVersion, 4)
+  const kept = new Map([['settings', { defaultsVersion: 3, callLanguage: 'en' }]])
+  const s2 = new Settings({ get: (k) => kept.get(k), set: (k, v) => kept.set(k, v), kind: 'memory' })
+  assert.equal(s2.get('callLanguage'), 'en', 'choix explicite conservé')
+})
+
+await test('Client NVIDIA : annulation d’un flux (barge-in) et absence de nouvelles tentatives pour les appels', async () => {
+  // 1) Flux en cours annulé : le lecteur est libéré et l’erreur est de kind « aborted »
+  let calls = 0
+  let cancelled = false
+  const encoder = new TextEncoder()
+  const client = new NvidiaClient({
+    apiKey: 'nvapi-test',
+    fetchImpl: async (url, init) => {
+      calls++
+      const stream = new ReadableStream({
+        start(ctrl) {
+          ctrl.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"Bonjour"}}]}\n\n'))
+          init.signal.addEventListener('abort', () => {
+            cancelled = true
+            try {
+              ctrl.error(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+            } catch {}
+          })
+        },
+        cancel() {
+          cancelled = true
+        },
+      })
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+  })
+  const ac = new AbortController()
+  const seen = []
+  await assert.rejects(
+    client.chat({
+      model: 'test/model',
+      messages: [{ role: 'user', content: 'Salut' }],
+      signal: ac.signal,
+      onDelta: (piece) => {
+        seen.push(piece)
+        ac.abort()
+      },
+    }),
+    (err) => err.kind === 'aborted',
+  )
+  assert.deepEqual(seen, ['Bonjour'])
+  assert.equal(cancelled, true, 'le flux HTTP est annulé')
+  assert.equal(calls, 1, 'aucune nouvelle tentative après annulation')
+
+  // 2) Erreur 500 avec retries: 1 -> une seule requête (pas de blocage de plusieurs secondes)
+  let tries = 0
+  const failing = new NvidiaClient({
+    apiKey: 'nvapi-test',
+    fetchImpl: async () => {
+      tries++
+      return new Response('{"detail":"indisponible"}', { status: 500 })
+    },
+  })
+  await assert.rejects(
+    failing.chat({ model: 'test/model', messages: [{ role: 'user', content: 'Salut' }], retries: 1 }),
+    (err) => err.status === 500,
+  )
+  assert.equal(tries, 1)
 })
 
 // ---------- commandes & réglages ----------

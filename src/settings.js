@@ -1,7 +1,7 @@
 import { config } from './config.js'
 import { DEFAULT_VOICE } from './voice/voices.js'
 
-const DEFAULTS_VERSION = 3
+const DEFAULTS_VERSION = 4
 // Anciennes valeurs par défaut : mises à jour une seule fois, sans toucher aux choix explicites.
 const LEGACY_DEFAULTS = {
   model: 'nvidia/nemotron-3-ultra-550b-a55b',
@@ -39,7 +39,7 @@ export const DEFAULT_SETTINGS = () => ({
   publicAiMax: 60, // durée maximale de cette activation, en minutes (jamais plus de 60)
   publicProgram: true, // les contacts peuvent utiliser .program / .programai dans leur discussion
   voice: DEFAULT_VOICE, // voix de l'IA au téléphone (femme, homme, alien, robot…)
-  callLanguage: config.voice?.language || 'auto', // langue parlée pendant les appels
+  callLanguage: config.voice?.language || 'fr', // langue parlée pendant les appels (fr par défaut : whisper se trompait en auto)
   callModel: config.voice?.model || '', // modèle rapide des appels ('' = même modèle que le chat)
   callSilenceMs: config.voice?.silenceMs || 600, // silence qui marque la fin d'une phrase au téléphone
   callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
@@ -100,6 +100,10 @@ export class Settings {
     if (saved.defaultsVersion !== 3) {
       if (saved.model === LEGACY_DEFAULTS_V2.model) this.data.model = d.model
       if (saved.visionModel === LEGACY_DEFAULTS_V2.visionModel) this.data.visionModel = d.visionModel
+    }
+    // v4 : transcription forcée en français (l'auto-détection whisper confondait les phrases courtes avec du turc)
+    if ((saved.defaultsVersion ?? 0) < 4 && (!saved.callLanguage || saved.callLanguage === 'auto')) {
+      this.data.callLanguage = 'fr'
     }
     this.data.defaultsVersion = DEFAULTS_VERSION
     if (Object.keys(saved).length) this.save()

@@ -148,10 +148,12 @@ export class CallSession extends EventEmitter {
   #onFrame(frame) {
     const level = rms(frame)
     // Seuil adaptatif : au-dessus du bruit de fond (plafonné) pour ne pas partir sur un « hum »
-    const minLevel = Math.max(this.cfg.threshold || 0, Math.min(0.024, (this.noiseFloor || 0) * 3))
-    const voiced = level >= minLevel
-    if (!voiced && !this.capturing) this.noiseFloor = Math.max(0.001, Math.min(0.008, (this.noiseFloor || 0.003) * 0.95 + level * 0.05))
     const busy = this.busy
+    const minLevel = Math.max(this.cfg.threshold || 0, Math.min(0.05, (this.noiseFloor || 0) * 3))
+    const voiced = level >= minLevel
+    if (!voiced && !this.capturing && !busy) {
+      this.noiseFloor = Math.max(0.001, Math.min(0.02, (this.noiseFloor || 0.003) * 0.95 + level * 0.05))
+    }
 
     if (this.capturing) {
       this.capture.push(frame)
@@ -207,7 +209,8 @@ export class CallSession extends EventEmitter {
     this.bargeFrames = []
     this.bargeMs = 0
     this.preRoll = []
-    // Coupe l'IA et invalide sa génération en cours
+    // Coupe l'IA et invalide sa génération en cours (le modèle aussi arrête de générer)
+    this.turn?.abort?.abort()
     this.generation++
     this.emit('bargein')
     this.speech.interrupt()
@@ -232,7 +235,8 @@ export class CallSession extends EventEmitter {
 
   #enqueueUtterance(pcm) {
     const gen = this.generation
-    const turn = { endedAt: performance.now(), sttMs: null, llmMs: null, ttsMs: null, firstAudioMs: null }
+    const abort = new AbortController()
+    const turn = { endedAt: performance.now(), sttMs: null, llmMs: null, ttsMs: null, firstAudioMs: null, abort }
     this.turn = turn
     this.chain = this.chain
       .then(() => this.#processUtterance(pcm, gen, turn))
@@ -250,6 +254,8 @@ export class CallSession extends EventEmitter {
       llmMs: Math.round(turn.llmMs || 0),
       ttsMs: Math.round(turn.ttsMs || 0),
       totalMs: Math.round(turn.firstAudioMs),
+      silenceMs: this.cfg.silenceMs, // attendu avant la voix (fin de phrase)
+      perceivedMs: Math.round(turn.firstAudioMs + (this.cfg.silenceMs || 0)), // délai ressenti depuis le dernier mot
     }
     this.log?.info?.(timing, 'Appel : délai avant la voix de l’IA')
     this.emit('latency', timing)
@@ -278,6 +284,7 @@ export class CallSession extends EventEmitter {
     const startedAt = performance.now()
     try {
       reply = await this.dialog.respond(text, {
+        signal: turn.abort.signal,
         onSentence: (sentence) => {
           if (this.ended || gen !== this.generation) return
           if (turn.llmMs == null) turn.llmMs = performance.now() - startedAt
@@ -335,6 +342,7 @@ export class CallSession extends EventEmitter {
       this.media.off?.('end', this._onMediaEnd)
     } catch {}
     this.generation++
+    this.turn?.abort?.abort()
     this.speech.interrupt()
     this.#resetCapture()
     this.pcmCarry = null

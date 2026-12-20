@@ -73,8 +73,8 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
   const caller = peerName ? `Ton interlocuteur s'appelle ${peerName}.` : ''
   const dir =
     direction === 'outgoing'
-      ? `C'est TOI qui appelles ${peerName || 'cette personne'} : commence naturellement par dire bonjour (par exemple « Allô, bonjour ! »).`
-      : `${peerName || "Ton interlocuteur"} t'appelle : c'est toi qui décroches, commence par une salutation brève et naturelle (par exemple « Allô ? »).`
+      ? `La conversation a DÉJÀ commencé : tu as appelé ${peerName || 'cette personne'} et tu as dit « Allô, bonjour ! ». Ne répète plus « Allô » ni « bonjour » : réponds directement à ce qu'on te dit.`
+      : `${peerName || "Ton interlocuteur"} t'appelle : c'est toi qui décroches et tu as déjà dit « Allô ? ». Ne répète plus « Allô » ni « bonjour » : réponds directement à ce qu'on te dit.`
   const lang = language && language !== 'auto' ? `Parle en priorité en ${language === 'fr' ? 'français' : language}.` : 'Parle dans la langue de ton interlocuteur (français par défaut).'
   let dateStr = ''
   try {
@@ -97,13 +97,16 @@ export function callSystemPrompt({ settings, ownerName = '', peerName = '', dire
 
 const MODEL_ERRORS = new Set([400, 403, 404, 410, 422])
 
+/** Modèle de secours rapide si le modèle du chat (ex : Ultra 550B) est indisponible ou saturé. */
+export const CALL_BACKUP_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'
+
 /** Erreur qui signifie « ce modèle ne marche pas / n'est pas accessible » (et non une panne réseau). */
 export function isModelError(err) {
   return !!err && (MODEL_ERRORS.has(Number(err.status)) || err.kind === 'model')
 }
 
 export class CallDialog {
-  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', log, maxHistory = 24 }) {
+  constructor({ client, settings, ownerName = '', peerName = '', direction = 'incoming', timeZone = 'Europe/Paris', language = 'auto', model = '', fallbackModel = '', altModel = CALL_BACKUP_MODEL, hedgeMs = 1200, callTimeoutMs = 20_000, log, maxHistory = 24 }) {
     this.client = client // NvidiaClient (chat)
     this.settings = settings
     this.ownerName = ownerName
@@ -113,7 +116,11 @@ export class CallDialog {
     this.language = language
     this.modelOverride = model
     this.fallbackModelOverride = fallbackModel
-    this.modelBroken = false
+    this.altModelOverride = altModel
+    this.modelBroken = false // au moins le modèle rapide a été refusé pendant cet appel
+    this.brokenModels = new Set() // modèles en erreur (403 / 404 / 400…) : plus réessayés pendant l'appel
+    this.hedgeMs = hedgeMs // délai avant de lancer le modèle principal en parallèle
+    this.callTimeoutMs = callTimeoutMs
     this.log = log
     this.maxHistory = maxHistory
     this.history = [] // { role: 'user' | 'assistant', content }
@@ -126,6 +133,10 @@ export class CallDialog {
 
   get fallbackModel() {
     return this.fallbackModelOverride || this.settings.get('model')
+  }
+
+  get altModel() {
+    return this.altModelOverride || ''
   }
 
   /** Ajoute une phrase dite par l'IA (ex : message d'accueil) dans l'historique. */
@@ -165,8 +176,13 @@ export class CallDialog {
     return null
   }
 
-  /** Génère une réponse en flux et envoie chaque phrase complète à onSentence. */
-  async #stream(messages, onSentence) {
+  /**
+   * Génère une réponse en flux et envoie chaque phrase complète à onSentence.
+   * Latence : le modèle rapide part tout de suite ; si aucun mot n'arrive (ou s'il est refusé),
+   * le modèle principal est lancé en parallèle et le premier qui parle gagne (l'autre est annulé).
+   */
+  async #stream(messages, onSentence, signal = null) {
+    const startedAt = performance.now()
     let buffer = ''
     let spoken = ''
     let sentenceIndex = 0
@@ -196,40 +212,144 @@ export class CallDialog {
         if (/[\p{L}\p{N}]/u.test(tail)) say(tail)
       }
     }
-    // Modèle rapide des appels ; si le modèle ne répond pas (accès refusé, introuvable), on bascule
-    // une fois sur le modèle principal au lieu de laisser un blanc.
-    let model = this.modelBroken ? this.fallbackModel : this.model
-    let triedFallback = this.modelBroken
-    let res = null
-    while (true) {
-      try {
-        res = await this.client.chat({
-          model,
-          messages,
-          temperature: 0.8,
-          maxTokens: 180,
-          reasoning: false,
-          onDelta: (piece) => {
-            buffer += piece
-            flush(false)
-          },
-        })
-        break
-      } catch (err) {
-        if (!spoken && !triedFallback && this.fallbackModel && this.fallbackModel !== model && isModelError(err)) {
-          this.log?.warn?.({ model, fallback: this.fallbackModel, err: err?.message }, 'Modèle d’appel indisponible : bascule sur le modèle principal')
-          this.modelBroken = true
-          model = this.fallbackModel
-          triedFallback = true
-          continue
-        }
-        throw err
-      }
+
+    // Ordre : modèle rapide des appels, modèle de secours rapide (ex : Nano Omni), modèle principal du chat.
+    // Un modèle qui a répondu « inaccessible » n'est plus retenté pendant le reste de l'appel.
+    const allModels = [...new Set([this.model, this.altModel, this.fallbackModel].filter(Boolean))]
+    let models = allModels.filter((m) => !this.brokenModels.has(m))
+    if (!models.length) {
+      this.brokenModels.clear()
+      models = allModels
     }
+    const attempts = new Map() // id -> { id, model, role, ctl, done }
+    let winnerId = null
+    let finished = false
+    let hedgeTimer = null
+    let nextModelIndex = 0
+    let settle = null
+    const done = new Promise((resolve, reject) => {
+      settle = { resolve, reject }
+    })
+
+    const end = (fn, value) => {
+      if (finished) return
+      finished = true
+      if (hedgeTimer) clearTimeout(hedgeTimer)
+      for (const a of attempts.values()) {
+        if (!a.ctl.signal.aborted) a.ctl.abort()
+      }
+      signal?.removeEventListener?.('abort', onAbort)
+      fn(value)
+    }
+    const onAbort = () => end(settle.reject, Object.assign(new Error('Requête annulée.'), { kind: 'aborted' }))
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener?.('abort', onAbort, { once: true })
+
+    const pickWinner = (id, a) => {
+      winnerId = id
+      if (hedgeTimer) clearTimeout(hedgeTimer)
+      for (const other of attempts.values()) {
+        if (other.id !== id && !other.ctl.signal.aborted) other.ctl.abort()
+      }
+      this.log?.info?.(
+        { model: a.model, ms: Math.round(performance.now() - startedAt), role: a.role },
+        'Appel : premier mot du modèle',
+      )
+    }
+
+    // Lance le modèle suivant disponible (immédiatement après une erreur, ou après hedgeMs si le précédent se tait).
+    const launchNext = (why) => {
+      while (nextModelIndex < models.length) {
+        const model = models[nextModelIndex]
+        const index = nextModelIndex++
+        if ([...attempts.values()].some((a) => a.model === model)) continue
+        if (why === 'hedge') {
+          this.log?.info?.({ model, ms: this.hedgeMs }, 'Appel : autre modèle lancé en parallèle (le précédent tarde)')
+        }
+        runAttempt(model, index === 0 ? 'fast' : `fallback${index}`, why)
+        return true
+      }
+      return false
+    }
+
+    const armHedge = () => {
+      if (finished || winnerId || nextModelIndex >= models.length) return
+      if (hedgeTimer) clearTimeout(hedgeTimer)
+      hedgeTimer = setTimeout(() => {
+        hedgeTimer = null
+        if (finished || winnerId) return
+        if (launchNext('hedge')) armHedge()
+      }, Math.max(10, this.hedgeMs || 1200))
+      hedgeTimer.unref?.()
+    }
+
+    const runAttempt = (model, role) => {
+      const id = `${role}:${model}`
+      const ctl = new AbortController()
+      const a = { id, model, role, ctl, done: false }
+      attempts.set(id, a)
+      Promise.resolve()
+        .then(() =>
+          this.client.chat({
+            model,
+            messages,
+            temperature: 0.8,
+            maxTokens: 160,
+            reasoning: false,
+            signal: ctl.signal,
+            retries: 1,
+            timeoutMs: this.callTimeoutMs,
+            onDelta: (piece) => {
+              if (finished || (winnerId && winnerId !== id)) return
+              if (!winnerId) pickWinner(id, a)
+              buffer += piece
+              flush(false)
+            },
+          }),
+        )
+        .then((res) => {
+          a.done = true
+          if (finished || (winnerId && winnerId !== id)) return
+          if (!winnerId) {
+            pickWinner(id, a)
+            // réponse non streamée (ex : faux client de test) : on découpe maintenant
+            buffer = String(res?.text || '')
+            flush(true)
+          }
+          end(settle.resolve, res)
+        })
+        .catch((err) => {
+          a.done = true
+          if (finished) return
+          if (signal?.aborted) return end(settle.reject, err)
+          if (winnerId === id) return end(settle.reject, err)
+          if (winnerId) return // un autre modèle a gagné : erreur de l'annulé, sans importance
+          if (isModelError(err)) {
+            this.brokenModels.add(model)
+            if (role === 'fast') this.modelBroken = true
+            this.log?.warn?.({ model, err: err?.message }, 'Modèle d’appel indisponible : bascule sur un autre modèle')
+          } else {
+            this.log?.warn?.({ model, err: err?.message }, 'Modèle d’appel en erreur : bascule sur un autre modèle')
+          }
+          if (launchNext('error')) {
+            armHedge()
+            return
+          }
+          if ([...attempts.values()].some((x) => !x.done)) return // un autre modèle est encore en cours
+          end(settle.reject, err)
+        })
+    }
+
+    if (!finished) {
+      launchNext('start')
+      armHedge()
+    }
+
+    const res = await done
     const full = String(res?.text || spoken).trim()
+    if (finished && !spoken && !buffer && signal?.aborted) return ''
     if (!full) return ''
     if (!spoken) {
-      // réponse non streamée (ex : faux client de test) : on découpe maintenant
       buffer = full
       flush(true)
     } else {
@@ -255,18 +375,19 @@ export class CallDialog {
   /**
    * Répond à `text` (ce que l'interlocuteur vient de dire).
    * onSentence(phrase, index) est appelé dès qu'une phrase est complète → à envoyer à la voix.
+   * signal : annule la génération (barge-in : l'interlocuteur reprend la parole).
    * Retourne le texte complet de la réponse (ou '').
    */
-  async respond(text, { onSentence } = {}) {
+  async respond(text, { onSentence, signal } = {}) {
     const userText = String(text ?? '').trim()
-    if (!userText) return ''
+    if (!userText || signal?.aborted) return ''
     this.history.push({ role: 'user', content: userText })
     const history = this.history.slice(-this.maxHistory)
     // Les messages de l'IA ne sont valides que si un tour « user » précède
     if (history[0]?.role !== 'user') history.unshift({ role: 'user', content: `(L'appel a commencé par : ${this.greeting || 'Allô ?'})` })
     const messages = [{ role: 'system', content: this.system }, ...history]
     try {
-      const res = await this.#stream(messages, onSentence)
+      const res = await this.#stream(messages, onSentence, signal)
       if (res?.full) {
         this.history.push({ role: 'assistant', content: res.full })
         this.#trim()
@@ -275,6 +396,7 @@ export class CallDialog {
     } catch (err) {
       // le message non traité est retiré pour ne pas décaler l'historique
       if (this.history[this.history.length - 1]?.content === userText) this.history.pop()
+      if (signal?.aborted || err?.kind === 'aborted') return ''
       this.log?.warn?.({ err: err?.message }, 'Réponse IA pendant l’appel impossible')
       return ''
     }

@@ -47,15 +47,24 @@ export class NvidiaClient {
     return !!this.apiKey
   }
 
-  /** Envoie la requête (avec nouvelles tentatives) et renvoie la Response HTTP réussie. */
-  async #send(path, { method = 'GET', body, timeoutMs = 90_000, accept = 'application/json' } = {}) {
+  /**
+   * Envoie la requête (avec nouvelles tentatives) et renvoie la Response HTTP réussie.
+   * signal : annule aussi la requête (ex : un autre modèle a répondu plus vite pendant un appel).
+   * retries : nombre total de tentatives (3 par défaut ; 1 = aucune nouvelle tentative, pour les appels).
+   */
+  async #send(path, { method = 'GET', body, timeoutMs = 90_000, accept = 'application/json', signal = null, retries = 3 } = {}) {
     if (!this.apiKey) {
       throw new AIError("NVIDIA_API_KEY manquante : ajoute ta clé (nvapi-...) dans les variables d'environnement.", { kind: 'config' })
     }
+    const attempts = Number.isFinite(Number(retries)) ? Math.max(1, Math.floor(Number(retries))) : 3
+    const aborted = () => !!signal?.aborted
+    const cancel = () => new AIError('Requête annulée.', { kind: 'aborted', status: 0 })
     let lastErr
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (aborted()) throw cancel()
       let res
       try {
+        const timeout = AbortSignal.timeout(timeoutMs)
         res = await this.fetch(`${this.baseUrl}${path}`, {
           method,
           headers: {
@@ -64,15 +73,17 @@ export class NvidiaClient {
             ...(body ? { 'Content-Type': 'application/json' } : {}),
           },
           body: body ? JSON.stringify(body) : undefined,
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         })
       } catch (err) {
+        if (aborted()) throw cancel()
         if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
           throw new AIError('Le modèle met trop de temps à répondre (délai dépassé). Essaie un modèle plus rapide.', { kind: 'timeout' })
         }
         lastErr = new AIError(`Erreur réseau vers NVIDIA : ${err?.message || err}`, { kind: 'network' })
-        if (attempt < 2) {
+        if (attempt < attempts - 1) {
           await sleep(1500 * (attempt + 1))
+          if (aborted()) throw cancel()
           continue
         }
         throw lastErr
@@ -87,9 +98,11 @@ export class NvidiaClient {
       } catch {}
       detail = (typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 300)
       lastErr = new AIError(httpMessage(res.status, detail), { status: res.status })
-      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
+      if ((res.status === 429 || res.status >= 500) && attempt < attempts - 1) {
+        if (aborted()) throw cancel()
         const retryAfter = Number(res.headers?.get?.('retry-after'))
         await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 2000 * (attempt + 1))
+        if (aborted()) throw cancel()
         continue
       }
       throw lastErr
@@ -107,8 +120,8 @@ export class NvidiaClient {
    * Le raisonnement arrive soit dans delta.reasoning_content / delta.reasoning, soit entre <think>…</think> dans le contenu.
    * -> même forme qu'une réponse non diffusée : { choices: [{ message: { content }, finish_reason }], model, usage }
    */
-  async #stream(path, { body, timeoutMs, onThinking, onDelta }) {
-    const res = await this.#send(path, { method: 'POST', body, timeoutMs, accept: 'text/event-stream' })
+  async #stream(path, { body, timeoutMs, onThinking, onDelta, signal = null, retries = undefined }) {
+    const res = await this.#send(path, { method: 'POST', body, timeoutMs, accept: 'text/event-stream', signal, retries })
     if (!res.body?.getReader) return res.json() // pas de flux (ex : faux client de test) : réponse classique
     const reader = res.body.getReader()
     const decoder = new TextDecoder()
@@ -190,6 +203,7 @@ export class NvidiaClient {
       try {
         await reader.cancel()
       } catch {}
+      if (signal?.aborted) throw new AIError('Requête annulée.', { kind: 'aborted', status: 0 })
       if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
         throw new AIError('Le modèle met trop de temps à répondre (délai dépassé). Essaie un modèle plus rapide.', { kind: 'timeout' })
       }
@@ -204,24 +218,40 @@ export class NvidiaClient {
    * onDelta(morceau) : appelé à chaque morceau de texte visible (pour parler pendant que le modèle écrit).
    * extra : champs supplémentaires du corps de la requête (ex : mm_processor_kwargs pour l'audio / la vidéo).
    */
-  async chat({ model, messages, temperature = 0.7, maxTokens = 1024, reasoning = false, onThinking = null, onDelta = null, extra = null, stream = null }) {
+  async chat({
+    model,
+    messages,
+    temperature = 0.7,
+    maxTokens = 1024,
+    reasoning = false,
+    onThinking = null,
+    onDelta = null,
+    extra = null,
+    stream = null,
+    signal = null,
+    retries = undefined,
+    timeoutMs = null,
+  }) {
     const unlimited = !(Number(maxTokens) > 0)
     const streaming = typeof onThinking === 'function' || typeof onDelta === 'function' || stream === true
     const body = { model, messages, temperature, top_p: 0.95, stream: streaming }
     if (!unlimited) body.max_tokens = Number(maxTokens)
     if (extra) Object.assign(body, extra)
     // Sans limite ou avec raisonnement, une réponse peut prendre plusieurs minutes
-    const timeoutMs = unlimited || streaming || reasoning ? 300_000 : 90_000
+    const limitMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : unlimited || streaming || reasoning ? 300_000 : 90_000
     // Active/désactive le "mode réflexion" des modèles qui le proposent
     if (/nemotron|qwen3|deepseek-v3\.[1-9]|glm-4\.[5-9]/i.test(model)) {
       body.chat_template_kwargs = { enable_thinking: !!reasoning, thinking: !!reasoning }
     }
-    const call = () => (streaming ? this.#stream('/chat/completions', { body, timeoutMs, onThinking, onDelta }) : this.#request('/chat/completions', { method: 'POST', body, timeoutMs }))
+    const call = () =>
+      streaming
+        ? this.#stream('/chat/completions', { body, timeoutMs: limitMs, onThinking, onDelta, signal, retries })
+        : this.#request('/chat/completions', { method: 'POST', body, timeoutMs: limitMs, signal, retries })
     let data
     try {
       data = await call()
     } catch (err) {
-      if (!body.chat_template_kwargs || (err.status !== 400 && err.status !== 422)) throw err
+      if (!body.chat_template_kwargs || (err.status !== 400 && err.status !== 422) || signal?.aborted) throw err
       delete body.chat_template_kwargs // le modèle n'accepte pas l'option : on réessaie sans
       data = await call()
     }
