@@ -27,7 +27,7 @@ import { cleanForSpeech, splitForSpeech } from '../src/voice/tts.js'
 import { CallDialog, callSystemPrompt, takeSentences } from '../src/voice/dialog.js'
 import { NvidiaClient } from '../src/ai/nvidia.js'
 import { Transcriber, geminiTranscribe, groqTranscribe, sttLanguage, whisperArgs } from '../src/voice/stt.js'
-import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelId, callProvider } from '../src/voice/callai.js'
+import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelChain, callModelId, callProvider } from '../src/voice/callai.js'
 import { SpeechQueue } from '../src/voice/speech.js'
 import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
 import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
@@ -1158,6 +1158,28 @@ await test('IA des appels : Z.ai GLM Flash en streaming (réflexion coupée) et 
   const noKeys = new CallAiClient({})
   assert.equal(noKeys.configured, false)
   await assert.rejects(() => noKeys.chat({ model: 'zai/glm-4.7-flash', messages: [] }), (err) => err.kind === 'config')
+
+  // Chaîne d'appel adaptée aux clés présentes : un service gratuit non configuré est sauté
+  const zaiOnly = new CallAiClient({
+    zai: new OpenAiCompatClient({ name: 'Z.ai', apiKey: 'z', baseUrl: 'https://x' }),
+  })
+  assert.deepEqual(callModelChain({ client: zaiOnly, primary: 'zai/glm-4.7-flash', backup: 'gemini/gemini-3.5-flash-lite' }), {
+    altModel: '',
+    extraModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+  })
+  const groqOnly = new CallAiClient({
+    groq: new OpenAiCompatClient({ name: 'Groq', apiKey: 'g', baseUrl: 'https://x' }),
+  })
+  assert.deepEqual(callModelChain({ client: groqOnly, primary: 'zai/glm-4.7-flash', backup: 'gemini/gemini-3.5-flash-lite' }), {
+    altModel: 'groq/openai/gpt-oss-20b',
+    extraModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+  })
+  assert.deepEqual(callModelChain({ client: router, primary: 'zai/glm-4.7-flash', backup: 'gemini/gemini-3.5-flash-lite' }), {
+    altModel: 'gemini/gemini-3.5-flash-lite',
+    extraModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+  })
+  // Sans client capable (test simple) : comportement d'origine
+  assert.equal(callModelChain({ primary: 'x/y', backup: 'z/w' }).altModel, 'z/w')
 })
 
 await test('Appel sans NVIDIA : Z.ai refusé → Gemini Flash-Lite prend le relais via le routeur', async () => {

@@ -12,6 +12,7 @@ import { canonicalChat, chatIds, isGroupJid, isPnJid, normalizeJid } from '../bo
 import { LocalTTS } from './tts.js'
 import { Transcriber } from './stt.js'
 import { CallDialog } from './dialog.js'
+import { callModelChain } from './callai.js'
 import { CallSession } from './call.js'
 import { ensurePiper, ensureVoiceModel, ensureWhisper, ensureWhisperModel } from './tools.js'
 import { voicePreset } from './voices.js'
@@ -469,6 +470,11 @@ export class CallService extends EventEmitter {
   async #beginSession({ call, direction, jid, chat, originChat, peerName, existingEntry = null }) {
     const media = new VoipMedia({ baileysVoip: this.voip, call, log: this.log })
     const spokenName = /^\+?[\d\s.\-()]+$/.test(peerName || '') ? '' : peerName
+    const chain = callModelChain({
+      client: this.client,
+      primary: this.settings.get('callModel') || '',
+      backup: this.vc.backupModel || '',
+    })
     const dialog = new CallDialog({
       client: this.client,
       settings: this.settings,
@@ -479,9 +485,8 @@ export class CallService extends EventEmitter {
       language: this.settings.get('callLanguage') || 'fr',
       model: this.settings.get('callModel') || '',
       fallbackModel: this.settings.get('model') || '',
-      altModel: this.vc.backupModel || undefined, // secours rapide gratuit (Gemini Flash-Lite par défaut)
-      // Si aucune clé gratuite (Z.ai / Gemini) n'est configurée, on retrouve les anciens modèles rapides NVIDIA
-      extraModels: ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning'],
+      altModel: chain.altModel, // secours rapide gratuit configuré (Gemini Flash-Lite par défaut)
+      extraModels: chain.extraModels, // autres services gratuits configurés, puis anciens modèles rapides NVIDIA
       log: this.log,
     })
     const session = new CallSession({

@@ -560,6 +560,23 @@ export class CallAiClient {
   }
 }
 
+/** Modèles d'appel gratuits (préfixe = service) et anciens modèles rapides NVIDIA (repli si aucune clé gratuite). */
+export const FREE_CALL_MODELS = ['zai/glm-4.7-flash', 'gemini/gemini-3.5-flash-lite', 'groq/openai/gpt-oss-20b']
+export const NVIDIA_FAST_MODELS = ['nvidia/nemotron-3.5-lightning-30b-a3b', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning']
+
+/**
+ * Ordre d'essai des modèles pendant un appel : modèle choisi (.modelappel), puis secours rapide gratuit
+ * (Gemini Flash-Lite par défaut), puis les autres services gratuits dont la clé est présente, puis NVIDIA.
+ * -> { altModel, extraModels } (transmis à CallDialog)
+ */
+export function callModelChain({ client = null, primary = '', backup = '' } = {}) {
+  const can = (m) => (typeof client?.can === 'function' ? client.can(m) : true)
+  const free = FREE_CALL_MODELS.filter((m) => m !== primary && can(m))
+  const altModel = backup && backup !== primary && can(backup) ? backup : free.shift() || ''
+  const extraModels = [...free, ...NVIDIA_FAST_MODELS].filter((m) => m !== primary && m !== altModel)
+  return { altModel, extraModels }
+}
+
 /** Construit les clients des fournisseurs d'appels à partir de la config (clés facultatives). */
 export function createCallAiClient({ config, nvidia = null, log = null, fetchImpl } = {}) {
   const v = config?.voice || {}
