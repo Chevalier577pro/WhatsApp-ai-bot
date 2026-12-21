@@ -5,7 +5,7 @@ const GRACE_MS = 6 * 3_600_000 // un envoi manqué (bot arrêté) est encore env
 const MAX_JOBS = 300
 const GUEST_MAX = 10 // programmations en attente par discussion pour les contacts
 
-export const JOB_ICON = { text: '💬', ai: '🤖', cmd: '⚙️' }
+export const JOB_ICON = { text: '💬', ai: '🤖', cmd: '⚙️', call: '📞' }
 
 const newId = (list) => {
   const used = new Set(list.map((j) => j.id))
@@ -16,8 +16,8 @@ const newId = (list) => {
 }
 
 /**
- * Messages, demandes à l'IA et commandes programmés (stockés dans le KVStore sous « jobs »).
- * job = { id, type: 'text' | 'ai' | 'cmd', chat (destinataire), body, at (ms), perm: 'owner' | 'guest',
+ * Messages, demandes à l'IA, commandes et appels programmés (stockés dans le KVStore sous « jobs »).
+ * job = { id, type: 'text' | 'ai' | 'cmd' | 'call', chat (destinataire / contact à appeler), body, at (ms), perm: 'owner' | 'guest',
  *         origin (discussion qui l'a demandé), by, name, createdAt }
  */
 export class Scheduler {

@@ -453,7 +453,7 @@ export class CallDialog {
    * signal : annule la génération (barge-in : l'interlocuteur reprend la parole).
    * Retourne le texte complet de la réponse (ou '').
    */
-  async respond(text, { onSentence, signal } = {}) {
+  async respond(text, { onSentence, signal, search = null } = {}) {
     const userText = String(text ?? '').trim()
     if (!userText || signal?.aborted) return ''
     this.history.push({ role: 'user', content: userText })
@@ -461,6 +461,18 @@ export class CallDialog {
       // Jusqu'à 1 recherche Internet + la réponse finale (2 passages chez le modèle au maximum)
       const maxRounds = this.webEnabled ? 1 : 0
       let extra = []
+      // Recherche demandée à voix haute (« cherche sur Internet… ») : on cherche tout de suite, même si la recherche auto est coupée
+      if (search) {
+        const found = await this.#searchForCall(search, signal)
+        if (signal?.aborted) return ''
+        const content = found?.results?.length
+          ? `${formatSearchResults(found, { links: false, maxChars: 1800 })}\n\n[Recherche Internet terminée] Réponds maintenant à la question à la voix, en une ou deux phrases, sans lire d'adresse ni de balise.`
+          : `[Recherche Internet pour « ${search} » : aucun résultat${found?.error ? ` (${found.error})` : ''}. Dis-le simplement à l'interlocuteur, sans rien inventer.]`
+        extra = [
+          { role: 'assistant', content: `(recherche Internet : ${search})` },
+          { role: 'user', content },
+        ]
+      }
       for (let round = 0; round <= maxRounds; round++) {
         const history = [...this.history.slice(-this.maxHistory), ...extra]
         // Les messages de l'IA ne sont valides que si un tour « user » précède

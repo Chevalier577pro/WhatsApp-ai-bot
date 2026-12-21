@@ -437,15 +437,37 @@ await test('Média ancien ou d’une autre discussion : réponse claire, jamais 
   assert.equal(ai.understood.length, 0)
 })
 
-await test('Note vocale dans « Moi » : déclenche ton IA ; chez un contact : gardée sans réponse', async () => {
-  const { bot, ai, up, friend, self } = await makeBot('voice')
+await test("Notes vocales : transcription automatique pour l'IA, réponse en note vocale, .ecoute off", async () => {
+  const { bot, ai, wa, up, friend, self } = await makeBot('voice')
+  bot.voiceDecode = async () => Buffer.from('PCM16')
+  bot.voiceTranscriber = () => ({ transcribe: async () => 'Tu peux me rappeler les courses ?' })
+  bot.voiceEncode = async () => Buffer.from('OGGOPUS')
+  bot.voiceTts = () => ({ synthesize: async () => Buffer.from('PCM') })
   await up(text(self, '.ai', { fromMe: true }))
   await up(text(friend, '.ai', { fromMe: true }))
-  await up(voice(friend), 300)
-  assert.equal(ai.calls.length, 0)
-  assert.match(bot.memory.get(friend).at(-1).t, /^\[note vocale réf:[0-9a-f]{6} · 5 s\]$/)
-  await up(voice(self, { fromMe: true }), 400)
+  // Note vocale d'un contact dans une discussion IA : transcrite, puis l'IA répond
+  await up(voice(friend), 400)
   assert.equal(ai.calls.length, 1)
+  assert.equal(ai.calls[0].history.at(-1).t, '[note vocale transcrite · 5 s] Tu peux me rappeler les courses ?')
+  assert.match(bot.memory.get(friend).at(-2).t, /\[note vocale transcrite · 5 s\] Tu peux me rappeler les courses \?/)
+  // Note vocale dans « Moi » : déclenche aussi ton IA
+  await up(voice(self, { fromMe: true }), 400)
+  assert.equal(ai.calls.length, 2)
+  // .vocal on : la réponse courte part en note vocale (OGG/Opus ptt), sans doublon texte
+  await up(text(self, '.vocal on', { fromMe: true }))
+  const n = wa.sent.length
+  await up(text(friend, 'Salut'), 500)
+  const note = wa.sent.slice(n).find((s) => s.jid === friend && s.content.ptt)
+  assert.ok(note, 'note vocale envoyée')
+  assert.equal(note.content.mimetype, 'audio/ogg; codecs=opus')
+  assert.equal(note.content.audio.toString(), 'OGGOPUS')
+  assert.ok(!wa.sent.slice(n).some((s) => s.jid === friend && s.content.text === 'Réponse IA'), 'pas de doublon texte')
+  // .ecoute off : la note vocale du contact reste sans réponse
+  await up(text(friend, '.ecoute off', { fromMe: true }))
+  const calls = ai.calls.length
+  await up(voice(friend), 300)
+  assert.equal(ai.calls.length, calls)
+  assert.match(bot.memory.get(friend).at(-1).t, /^\[note vocale réf:[0-9a-f]{6} · 5 s\]$/)
 })
 
 await test('Réglages : IA par défaut / IA de compréhension / migration, menu et aide', async () => {

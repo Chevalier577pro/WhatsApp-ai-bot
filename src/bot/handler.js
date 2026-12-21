@@ -22,9 +22,16 @@ import { Scheduler } from './scheduler.js'
 import { LiveThinking } from './thinking.js'
 import { hasSpecialists } from '../ai/specialists.js'
 import { mediaKind, prepareForOmni, toWhatsAppVideo, DEFAULT_MAX_B64 } from '../media/prepare.js'
+import { LocalTTS, cleanForSpeech } from '../voice/tts.js'
+import { Transcriber } from '../voice/stt.js'
+import { whisperBinary } from '../voice/tools.js'
+import { pcmToVoiceNote, decodeToPcm, VOICE_NOTE_MIME } from '../voice/note.js'
+import { isQuietNow } from '../utils/when.js'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const VOICE_NOTE_MAX_CHARS = 900 // au-delà, la réponse part en texte (une note vocale reste courte)
 const FRESH_MS = 10 * 60_000 // on ne répond pas aux vieux messages reçus pendant une coupure
 const PENDING_MS = 5 * 60_000
 const ATTACHMENTS_PER_REPLY = 12 // images et fichiers lus au plus avant une réponse
@@ -74,6 +81,12 @@ export class Bot {
     this.generatedAt = new Map() // discussion -> dernière génération (limite pour les contacts)
     this.startedAt = Date.now()
     this.media = media || null // .song / .video (créé au premier usage s'il n'est pas fourni)
+    // Notes vocales : réponses en vocal (voix Piper) et transcription des notes vocales reçues
+    this.tts = null // LocalTTS créé au premier usage (ou celui des appels)
+    this.transcriber = null // Transcriber créé au premier usage si le service d'appels n'en fournit pas
+    this.lastVoiceNote = new Map() // discussion -> le dernier message reçu était une note vocale (.vocal auto)
+    this.voiceDecode = decodeToPcm // remplaçables dans les tests
+    this.voiceEncode = pcmToVoiceNote
     this.scheduler = new Scheduler({ bot: this, kv, log, timeZone: config.timeZone })
     this.agent = createAgent(this) // commandes lancées par l'IA, programmation
     this.commands = createCommands(this)
@@ -89,6 +102,97 @@ export class Bot {
     this.scheduler.start() // messages programmés
     this.tempTimer = setInterval(() => this.sweepTemp().catch((err) => this.log.warn({ err: err?.message }, 'Fin de session IA')), 20_000)
     this.tempTimer.unref?.()
+  }
+
+  // ---------- notes vocales & plage silencieuse ----------
+
+  /** Plage silencieuse / mode nuit (.nuit) : ni réponse aux messages ni appel décroché. */
+  isQuiet(now = Date.now()) {
+    return isQuietNow(this.settings.get('quietHours'), { timeZone: this.config?.timeZone || 'Europe/Paris', now })
+  }
+
+  /** Voix Piper des notes vocales (celle des appels si le service d'appels est branché). */
+  voiceTts() {
+    if (!this.tts) this.tts = this.calls?.tts || new LocalTTS({ log: this.log, ffmpegPath: this.config?.media?.ffmpegPath })
+    return this.tts
+  }
+
+  /** Écoute des notes vocales : celle des appels, sinon un Transcriber avec les clés gratuites (Groq / Gemini / whisper.cpp). */
+  voiceTranscriber() {
+    if (this.calls?.transcriber) return this.calls.transcriber
+    if (this.transcriber) return this.transcriber
+    const vc = this.config?.voice || {}
+    if (!(vc.groqApiKey || vc.geminiApiKey) && !fs.existsSync(whisperBinary())) return null // rien pour écouter
+    this.transcriber = new Transcriber({
+      mode: vc.stt || 'auto',
+      groqKey: vc.groqApiKey || '',
+      groqModel: vc.sttModel || 'whisper-large-v3-turbo',
+      groqBaseUrl: vc.groqBaseUrl || undefined,
+      geminiKey: vc.geminiApiKey || '',
+      geminiModel: vc.geminiSttModel || 'gemini-transcribe-1',
+      geminiBaseUrl: vc.geminiBaseUrl || undefined,
+      whisperModel: vc.whisperModel || 'base',
+      language: this.settings.get('callLanguage') || 'fr',
+      log: this.log,
+    })
+    return this.transcriber
+  }
+
+  /** Réponse envoyée en note vocale (voix Piper -> OGG/Opus). -> false (envoi en texte) si trop long ou voix indisponible. */
+  async sendVoiceNote(chat, text, options = {}) {
+    if (cleanForSpeech(text).length > VOICE_NOTE_MAX_CHARS) return false
+    try {
+      const pcm = await this.voiceTts().synthesize(text, this.settings.get('voice') || 'femme')
+      if (!pcm?.length) return false
+      const audio = await this.voiceEncode(pcm, { ffmpegPath: this.config?.media?.ffmpegPath })
+      if (!audio?.length) return false
+      await this.wa.send(chat, { audio, mimetype: VOICE_NOTE_MIME, ptt: true }, options)
+      return true
+    } catch (err) {
+      this.log.warn({ err: err?.message }, 'Note vocale en réponse impossible : envoi en texte')
+      return false
+    }
+  }
+
+  /**
+   * Transcrit les notes vocales reçues (les 4 dernières pas encore écoutées) pour que l'IA les comprenne :
+   * « [note vocale réf:a3f9c1 · 5 s] » devient « [note vocale transcrite · 5 s] Bonjour, tu peux… »
+   * dans l'historique envoyé à l'IA et dans la mémoire de la discussion.
+   */
+  async seeVoiceNotes(ctx, history, toOwner = false) {
+    if (this.settings.get('voiceNotes') === false) return history
+    const rx = /^\[note vocale réf:([0-9a-f]+)/
+    const todo = []
+    for (let i = history.length - 1; i >= 0 && todo.length < 4; i--) {
+      const e = history[i]
+      const m = rx.exec(e.t || '')
+      if (!m || e.r === 'bot') continue
+      if (e.r === 'me' && !toOwner) continue // discussion avec un contact : on n'écoute que ses notes vocales
+      todo.push({ i, ref: m[1], seconds: e.t.match(/ · (\d+) s\]/)?.[1] || '' })
+    }
+    if (!todo.length) return history
+    const transcriber = this.voiceTranscriber()
+    if (!transcriber) return history
+    const ffmpegPath = this.config?.media?.ffmpegPath
+    const seen = new Map()
+    const worker = async (item) => {
+      const media = this.medias.get(item.ref)
+      if (!media || media.kind !== 'audio' || media.chat !== ctx.chat) return
+      try {
+        const raw = await this.wa.downloadMedia(media.msg)
+        const pcm = await this.voiceDecode(raw, { ffmpegPath })
+        const text = String((await transcriber.transcribe(pcm)) || '').trim()
+        if (!text) return
+        const seconds = Number(media.seconds) > 0 ? ` · ${Math.round(media.seconds)} s` : ''
+        const entry = `[note vocale transcrite${seconds}] ${text}`
+        this.memory.setVoiceText(ctx.chat, item.ref, entry)
+        seen.set(item.i, entry)
+      } catch (err) {
+        this.log.warn({ err: err?.message }, 'Note vocale non transcrite')
+      }
+    }
+    await Promise.all(todo.map(worker))
+    return history.map((e, idx) => (seen.has(idx) ? { ...e, t: seen.get(idx) } : e))
   }
 
   /** Prévient quand l'IA activée par un contact (.ai) arrive au bout de sa durée. */
@@ -310,8 +414,10 @@ export class Bot {
     if (!modes.length) return
     const image = this.rememberImage(ctx)
     const media = this.registerMedia(ctx)
-    this.memory.add(chat, { r: 'me', text: media ? describeMedia(ctx.content, media) : describe(ctx.content), image })
+    this.lastVoiceNote.set(chat, ctx.content?.type === 'audioMessage' && ctx.content?.media === 'note vocale')
+    this.memory.add(chat, { r: 'me', text: media ? describeMedia(ctx.content, media) : describe(ctx.content), image, voice: media?.voiceNote ? media.ref : undefined })
     const wants = text || image || media?.triggers
+    if (this.isQuiet()) return // plage silencieuse (.nuit) : message gardé en mémoire, aucune réponse
     // Dans ta discussion perso (« Moi ») avec .ai actif : tu discutes en privé avec ton IA
     if (ctx.self && modes.includes('ai') && wants && ctx.fresh) return this.schedule(ctx, 'ai', 0)
     this.cancel(chat) // tu as répondu toi-même : on annule la réponse automatique prévue
@@ -342,8 +448,11 @@ export class Bot {
     if (!isGroup && msg.pushName) this.setLabel(chat, msg.pushName)
     const image = this.rememberImage(ctx)
     const media = this.registerMedia(ctx)
-    this.memory.add(chat, { r: 'them', name, text: media ? describeMedia(content, media) : describe(content), image })
+    this.memory.add(chat, { r: 'them', name, text: media ? describeMedia(content, media) : describe(content), image, voice: media?.voiceNote ? media.ref : undefined })
     this.lastIncoming.set(chat, msg)
+    if (content.type === 'audioMessage') this.lastVoiceNote.set(chat, content.media === 'note vocale')
+    else if (content.text) this.lastVoiceNote.set(chat, false)
+    if (this.isQuiet()) return // plage silencieuse (.nuit) : message gardé en mémoire, aucune réponse
     if ((!content.text && !image && !media?.triggers) || !ctx.fresh) return // autre média sans texte : gardé en mémoire, pas de réponse
     if (
       isGroup &&
@@ -378,7 +487,8 @@ export class Bot {
   /**
    * Enregistre une image, vidéo ou note vocale reçue sous une référence courte (réf:a3f9c1) visible dans la mémoire :
    * l'IA par défaut la confie ensuite, à la demande, à l'IA de compréhension audio / vidéo / image.
-   * -> { ref, kind, seconds, triggers } ou null. triggers : le média seul déclenche une réponse (image ; vocal dans « Moi »).
+   * -> { ref, kind, seconds, triggers, voiceNote } ou null.
+   * triggers : le média seul déclenche une réponse (image ; note vocale dans « Moi », ou chez un contact si .ecoute on).
    */
   registerMedia(ctx) {
     if (!this.settings.get('vision') || !ctx.key?.id) return null
@@ -388,10 +498,12 @@ export class Bot {
     if (!kind || (type === 'documentMessage' && kind === 'image')) return null // images en document : lues comme des fichiers
     const ref = crypto.randomBytes(3).toString('hex')
     const seconds = Number(node?.seconds) || 0
-    this.medias.set(ref, { msg: ctx.msg, kind, chat: ctx.chat, seconds, mimetype: node?.mimetype || '' })
+    const voiceNote = type === 'audioMessage' && !!node?.ptt
+    this.medias.set(ref, { msg: ctx.msg, kind, chat: ctx.chat, seconds, mimetype: node?.mimetype || '', voiceNote })
     this.lastMedia.set(ctx.chat, ref)
     if (this.lastMedia.size > 300) this.lastMedia.delete(this.lastMedia.keys().next().value)
-    return { ref, kind, seconds, triggers: kind === 'image' || (kind === 'audio' && !!ctx.self) }
+    const listen = voiceNote && this.settings.get('voiceNotes') !== false
+    return { ref, kind, seconds, voiceNote, triggers: kind === 'image' || (kind === 'audio' && !!ctx.self) || (listen && this.voiceTranscriber() !== null) }
   }
 
   /** Décrit une image avec le modèle de vision. -> texte pour l'IA. */
@@ -516,6 +628,7 @@ export class Bot {
       return
     }
     if (!this.wa.connected || !this.canReply(ctx.ids, mode)) return
+    if (this.isQuiet()) return // plage silencieuse (.nuit) : aucune réponse
     let history = this.memory.get(chat)
     const last = history[history.length - 1]
     // On répond au dernier message : celui de l'interlocuteur, ou le tien (discussion « Moi » ou .aai)
@@ -528,6 +641,7 @@ export class Bot {
     try {
       await this.wa.presence(chat, 'composing')
       history = await this.seeImages(ctx, history)
+      history = await this.seeVoiceNotes(ctx, history, toOwner)
       const info = await this.chatInfo(ctx)
       const perm = toOwner ? 'owner' : 'guest' // toi : tout est permis • un contact : commandes publiques, programmation dans sa discussion
       const res = await this.ai.reply({
@@ -566,7 +680,19 @@ export class Bot {
         await this.wa.send(chat, item, opts)
         opts = {}
       }
-      await this.sendAll(chat, { text, files }, opts)
+      // Note vocale en réponse (.vocal) : voix Piper -> OGG/Opus ; repli en texte si trop long ou voix indisponible
+      const replyMode = this.settings.get('voiceReply') || 'off'
+      const wantVoice =
+        !!text &&
+        !files.length &&
+        !(special?.media || []).length &&
+        (replyMode === 'on' || (replyMode === 'auto' && !!this.lastVoiceNote.get(chat)))
+      let sentVoice = false
+      if (wantVoice) {
+        sentVoice = await this.sendVoiceNote(chat, text, opts)
+        if (sentVoice) opts = {}
+      }
+      if (!sentVoice) await this.sendAll(chat, { text, files }, opts)
       await live?.finish() // le raisonnement en direct disparaît dès que la réponse est partie
       this.memory.addAfter(chat, { r: 'bot', mode, text: [special ? special.memory : res.text, ...(res.tags || [])].filter(Boolean).join('\n'), files }, last.ts)
       if (plan) await plan.run()

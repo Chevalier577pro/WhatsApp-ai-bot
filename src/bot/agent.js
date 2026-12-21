@@ -156,6 +156,22 @@ export function createAgent(bot) {
     const chat = job.chat
     const ids = [chat]
     const isGroup = isGroupJid(chat)
+    if (job.type === 'call') {
+      // Appel programmé (.aicall … à 18h) : l'IA appelle le contact à l'heure dite
+      const label = job.name || bot.label(chat)
+      if (bot.isQuiet?.()) {
+        if (job.perm === 'owner') {
+          await bot.notifyOwner(`🌙 Appel programmé n°${job.id} vers *${label}* ignoré : plage silencieuse (.nuit) en cours.`)
+        }
+        return
+      }
+      if (!bot.calls?.ready) throw new Error("service d'appels indisponible pour l'instant")
+      await bot.calls.place({ jid: chat, originChat: job.origin || chat, self: bot.isSelf([job.origin || chat]) })
+      if (job.perm === 'owner' && !bot.isSelf(ids)) {
+        await bot.notifyOwner(`✅ Appel programmé n°${job.id} lancé → *${label}*`)
+      }
+      return
+    }
     if (job.type === 'text') {
       await bot.sendAll(chat, { text: job.body })
       bot.memory.add(chat, { r: 'me', text: job.body })

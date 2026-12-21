@@ -58,6 +58,7 @@ export class Memory {
     if (entry.name) item.n = String(entry.name).slice(0, 60)
     if (entry.mode) item.m = String(entry.mode)
     if (entry.image) item.i = String(entry.image) // image pas encore regardée par l'IA (id du message)
+    if (entry.voice) item.v = String(entry.voice) // note vocale pas encore transcrite (réf du média)
     if (entry.files?.length) item.f = entry.files.slice(0, 5).map(fileForMemory) // fichiers envoyés par l'IA
     list.splice(index, 0, item)
     this.kv.set(this.#key(chat), this.#fit(list.slice(-this.#limit())))
@@ -70,6 +71,16 @@ export class Memory {
     if (index === -1) return
     const item = { ...list[index], t: String(text).slice(0, MAX_ATTACHMENT) }
     delete item.i
+    this.kv.set(this.#key(chat), this.#fit([...list.slice(0, index), item, ...list.slice(index + 1)]))
+  }
+
+  /** Remplace « [note vocale réf:…] » par sa transcription une fois la note vocale écoutée. */
+  setVoiceText(chat, ref, text) {
+    const list = this.get(chat)
+    const index = list.findIndex((e) => e.v === ref)
+    if (index === -1) return
+    const item = { ...list[index], t: String(text).slice(0, MAX_ATTACHMENT) }
+    delete item.v
     this.kv.set(this.#key(chat), this.#fit([...list.slice(0, index), item, ...list.slice(index + 1)]))
   }
 

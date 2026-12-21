@@ -216,3 +216,49 @@ export function formatLocalIso(ms, tz = 'Europe/Paris') {
 }
 
 export const WHEN_HELP = 'Exemples : *16h30* • *demain 9h* • *dans 2h* • *vendredi 18h* • *25/12 à 10h* • *2026-12-25 10:00*'
+
+const quietTime = (m) => {
+  const h = Math.floor(m / 60)
+  const min = m % 60
+  return `${h}h${min ? String(min).padStart(2, '0') : ''}`
+}
+
+/**
+ * Comprend une plage horaire silencieuse : « 22h-8h », « 22h30-7h », « 23:00 à 6:30 », « minuit-8h ».
+ * -> { start, end, label } (minutes depuis minuit ; end peut valoir 1440 = minuit) ou null.
+ */
+export function parseQuietRange(input) {
+  const raw = norm(input)
+    .replace(/^(?:de|depuis)\s+/, '')
+    .replace(/^entre\s+/, '')
+    .replace(/\bminuit\b/g, '0h')
+    .replace(/\bmidi\b/g, '12h')
+    .replace(/\s+et\s+/, '-')
+    .replace(/\s+(?:a|au|jusqu'a|jusque)\s+/g, '-')
+    .trim()
+  const m = raw.match(/^(\d{1,2})(?:\s*(?:h|:)\s*(\d{2})?)?\s*(?:-|–|—)\s*(\d{1,2})(?:\s*(?:h|:)\s*(\d{2})?)?$/)
+  if (!m) return null
+  const toMin = (h, min, isEnd) => {
+    const hh = Number(h)
+    const mm = min === undefined ? 0 : Number(min)
+    if (!Number.isInteger(hh) || !Number.isInteger(mm) || mm < 0 || mm > 59) return null
+    if (hh === 24 && mm === 0 && isEnd) return 1440
+    if (hh < 0 || hh > 23) return null
+    return hh * 60 + mm
+  }
+  const start = toMin(m[1], m[2], false)
+  const end = toMin(m[3], m[4], true)
+  if (start === null || end === null || start === end) return null
+  return { start, end, label: `${quietTime(start)}-${quietTime(end)}` }
+}
+
+/** La plage silencieuse est-elle active maintenant ? (heure locale du fuseau) */
+export function isQuietNow(range, { timeZone = 'Europe/Paris', now = Date.now() } = {}) {
+  const parsed = typeof range === 'string' ? parseQuietRange(range) : range
+  if (!parsed) return false
+  const p = tzParts(now, timeZone)
+  const cur = p.h * 60 + p.min
+  const { start, end } = parsed
+  if (start === end) return false
+  return start < end ? cur >= start && cur < end : cur >= start || cur < end
+}

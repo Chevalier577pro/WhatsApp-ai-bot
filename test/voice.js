@@ -29,7 +29,8 @@ import { NvidiaClient } from '../src/ai/nvidia.js'
 import { Transcriber, geminiTranscribe, groqTranscribe, sttLanguage, whisperArgs } from '../src/voice/stt.js'
 import { CallAiClient, GeminiClient, OpenAiCompatClient, callModelChain, callModelId, callProvider, createCallAiClient, geminiThinking } from '../src/voice/callai.js'
 import { SpeechQueue } from '../src/voice/speech.js'
-import { CallSession, FRAME_BYTES } from '../src/voice/call.js'
+import { CallSession, FRAME_BYTES, parseHangupCommand, parseVoiceSearch } from '../src/voice/call.js'
+import { isQuietNow, parseQuietRange } from '../src/utils/when.js'
 import { CallService, formatCallDuration, formatCallTranscript, parseCallNumber, VoipMedia } from '../src/voice/service.js'
 import { extractTarGz, WHISPER_MODELS, normalizeWhisperSize } from '../src/voice/tools.js'
 
@@ -455,10 +456,140 @@ await test('Appel : le modèle demande une recherche Internet, le bot cherche pu
   settings.set('web', false)
   const offDialog = new CallDialog({ client: { chat: async () => ({ text: 'Bonjour.' }) }, settings, log: silent })
   assert.doesNotMatch(offDialog.system, /<web>/)
+
+  // Recherche demandée à voix haute (« cherche sur Internet… ») : forcée même avec .web off
+  const forcedSearches = []
+  const forcedSeen = []
+  const forcedDialog = new CallDialog({
+    client: {
+      chat: async (args) => {
+        forcedSeen.push(args.messages)
+        return { text: 'Il fera beau demain à Paris.' }
+      },
+    },
+    settings,
+    ownerName: 'Alex',
+    model: 'fast/model',
+    altModel: '',
+    fallbackModel: '',
+    hedgeMs: 200,
+    log: silent,
+    search: async (q) => {
+      forcedSearches.push(q)
+      return { query: q, provider: 'test', results: [{ title: 'Météo', url: 'https://exemple.fr', snippet: 'Soleil 24 °C' }] }
+    },
+  })
+  assert.doesNotMatch(forcedDialog.system, /<web>/)
+  const forcedReply = await forcedDialog.respond('Cherche sur Internet la météo à Paris', { search: 'la météo à Paris' })
+  assert.equal(forcedReply, 'Il fera beau demain à Paris.')
+  assert.deepEqual(forcedSearches, ['la météo à Paris'])
+  assert.equal(forcedSeen.length, 1, 'un seul passage chez le modèle après la recherche')
+  assert.match(String(forcedSeen[0].at(-1).content), /Soleil 24 °C/)
   await kv.close()
 })
 
 // ---------- file de parole & session d'appel ----------
+
+class FakeMedia extends EventEmitter {
+  constructor() {
+    super()
+    this.played = []
+    this.stopped = 0
+    this.closed = false
+    this.playGate = null
+  }
+  async play(pcm) {
+    this.played.push(pcm)
+    if (this.playGate) await this.playGate
+  }
+  stopPlayback() {
+    this.stopped++
+  }
+  close() {
+    this.closed = true
+  }
+}
+
+await test('Commandes vocales : « cherche sur Internet… » force la recherche, « raccroche » termine l’appel', async () => {
+  assert.equal(parseHangupCommand('Raccroche !'), true)
+  assert.equal(parseHangupCommand('au revoir'), true)
+  assert.equal(parseHangupCommand('Tu peux raccrocher ?'), true)
+  assert.equal(parseHangupCommand('raccroche pas'), false)
+  assert.equal(parseHangupCommand('bonjour'), false)
+  assert.equal(parseVoiceSearch('Cherche sur Internet la météo à Paris'), 'la météo à Paris')
+  assert.equal(parseVoiceSearch('recherche sur le web les JO 2028'), 'les JO 2028')
+  assert.equal(parseVoiceSearch('Cherche sur Internet'), '')
+  assert.equal(parseVoiceSearch('cherche la météo'), null)
+
+  const media = new FakeMedia()
+  const spoken = []
+  const tts = {
+    synthesize: async (text) => {
+      spoken.push(text)
+      return Buffer.alloc(1600)
+    },
+  }
+  const phrases = ['Cherche sur Internet', 'Cherche sur Internet la météo à Paris', 'Raccroche']
+  let turn = 0
+  const transcriber = { transcribe: async () => phrases[turn++] }
+  const dialogCalls = []
+  const dialog = {
+    greet: async () => 'Allô ?',
+    respond: async (text, opts = {}) => {
+      dialogCalls.push({ text, search: opts.search })
+      opts.onSentence?.('Demain il fera beau à Paris.')
+      return 'Demain il fera beau à Paris.'
+    },
+  }
+  const transcripts = []
+  const session = new CallSession({
+    media,
+    dialog,
+    tts,
+    transcriber,
+    voice: 'femme',
+    log: silent,
+    config: { greeting: false, silenceMs: 120, threshold: 0.02, bargeIn: false },
+    onTranscript: (who, text) => transcripts.push({ who, text }),
+  })
+  const ended = new Promise((r) => session.once('end', r))
+  await session.start()
+  const say = async () => {
+    media.emit('pcm', Buffer.concat([toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame(), toneFrame()]))
+    media.emit('pcm', silentFrames(8))
+    await sleep(160)
+  }
+  // 1) « cherche sur Internet » sans sujet : l'IA demande quoi chercher, sans appeler le modèle
+  await say()
+  assert.equal(dialogCalls.length, 0)
+  assert.ok(spoken.some((t) => /Que veux-tu que je cherche/.test(t)))
+  // 2) « cherche sur Internet la météo à Paris » : recherche forcée passée au dialogue
+  await say()
+  assert.deepEqual(dialogCalls, [{ text: 'Cherche sur Internet la météo à Paris', search: 'la météo à Paris' }])
+  // 3) « raccroche » : l'IA dit au revoir puis raccroche
+  await say()
+  const info = await ended
+  assert.equal(info.reason, 'local')
+  assert.equal(dialogCalls.length, 1, 'le modèle n’est pas appelé pour raccrocher')
+  assert.ok(spoken.some((t) => /au revoir/i.test(t)), 'phrase d’au revoir lue à voix haute')
+  assert.ok(transcripts.some((t) => t.who === 'assistant' && /au revoir/i.test(t.text)))
+  assert.equal(media.closed, true)
+})
+
+await test('Plage silencieuse (.nuit) : lecture des plages et heure locale', () => {
+  assert.deepEqual(parseQuietRange('22h-8h'), { start: 1320, end: 480, label: '22h-8h' })
+  assert.deepEqual(parseQuietRange('22h30-7h'), { start: 1350, end: 420, label: '22h30-7h' })
+  assert.deepEqual(parseQuietRange('23:00 à 6:30'), { start: 1380, end: 390, label: '23h-6h30' })
+  assert.deepEqual(parseQuietRange('entre 22h et 7h'), { start: 1320, end: 420, label: '22h-7h' })
+  assert.deepEqual(parseQuietRange('minuit-8h'), { start: 0, end: 480, label: '0h-8h' })
+  assert.equal(parseQuietRange('8h-8h'), null)
+  assert.equal(parseQuietRange('n’importe quoi'), null)
+  // 21/12/2026 22:30 UTC = 23:30 à Paris (hiver)
+  const evening = Date.UTC(2026, 11, 21, 22, 30)
+  assert.equal(isQuietNow('22h-8h', { timeZone: 'Europe/Paris', now: evening }), true)
+  assert.equal(isQuietNow('22h-8h', { timeZone: 'Europe/Paris', now: evening + 9 * 3_600_000 }), false)
+  assert.equal(isQuietNow('', { timeZone: 'Europe/Paris', now: evening }), false)
+})
 
 await test('File de parole : joue dans l’ordre et se coupe à l’interruption', async () => {
   const played = []
@@ -627,26 +758,6 @@ await test('Media VoIP : silence continu vers l’appel, parole, audio entrant e
   await sleep(140)
   assert.equal(pushed.length, count, 'plus de trames après fermeture')
 })
-
-class FakeMedia extends EventEmitter {
-  constructor() {
-    super()
-    this.played = []
-    this.stopped = 0
-    this.closed = false
-    this.playGate = null
-  }
-  async play(pcm) {
-    this.played.push(pcm)
-    if (this.playGate) await this.playGate
-  }
-  stopPlayback() {
-    this.stopped++
-  }
-  close() {
-    this.closed = true
-  }
-}
 
 await test('Session d’appel : écoute, transcrit, répond à la voix et raccroche', async () => {
   const media = new FakeMedia()
@@ -1478,7 +1589,8 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   const ai = {
     calls: [],
     client: { configured: true, listModels: async () => [] },
-    async reply() {
+    async reply(args) {
+      this.calls.push(args)
       return { text: 'ok', files: [], cmds: [], schedules: [], tags: [] }
     },
   }
@@ -1646,6 +1758,69 @@ await test('Commandes : .voix, .autoaicall et .aicall (discussion, Moi, stop, st
   assert.match(last(), /Transcription des appels dans « Moi » : oui/)
   await up(incoming(self, '.statut', { fromMe: true }))
   assert.match(last(), /Appels vocaux IA : prêts/)
+
+  // .aicall programmé : « .aicall +33… dans 2h » crée un job d'appel exécuté à l'heure dite
+  const placedBefore = calls.placed.length
+  await up(incoming(self, '.aicall +33698765432 dans 2h', { fromMe: true }))
+  assert.match(last(), /Programmé/)
+  assert.match(last(), /Appel IA/)
+  const job = bot.scheduler.list().find((j) => j.type === 'call')
+  assert.ok(job, 'appel programmé créé')
+  assert.equal(job.chat, '33698765432@s.whatsapp.net')
+  assert.ok(job.at > Date.now() + 3_500_000 && job.at <= Date.now() + 2 * 3_600_000 + 5000)
+  await bot.scheduler.tick(job.at + 1000)
+  await sleep(30)
+  assert.equal(calls.placed.length, placedBefore + 1)
+  assert.equal(calls.placed.at(-1).jid, '33698765432@s.whatsapp.net')
+  assert.ok(!bot.scheduler.list().some((j) => j.id === job.id), 'job consommé')
+
+  // Plage silencieuse : appel programmé ignoré + prévenu dans « Moi », messages sans réponse
+  await up(incoming(self, '.nuit 22h-8h', { fromMe: true }))
+  assert.equal(settings.get('quietHours'), '22h-8h')
+  assert.match(last(), /22h-8h/)
+  const realIsQuiet = bot.isQuiet.bind(bot)
+  bot.isQuiet = () => true
+  await up(incoming(self, '.aicall +33698765432 dans 1h', { fromMe: true }))
+  const job2 = bot.scheduler.list().find((j) => j.type === 'call')
+  const sentBefore = wa.sent.length
+  await bot.scheduler.tick(job2.at + 1000)
+  await sleep(30)
+  assert.equal(calls.placed.length, placedBefore + 1, 'aucun appel passé pendant la plage silencieuse')
+  assert.match(wa.sent.slice(sentBefore).map((s) => s.text).join('\n'), /ignoré.*plage silencieuse/)
+  await up(incoming(friend, '.ai', { fromMe: true }))
+  const aiCalls = ai.calls.length
+  await up(incoming(friend, 'Salut'), 120)
+  assert.equal(ai.calls.length, aiCalls, 'aucune réponse IA pendant la plage silencieuse')
+  bot.isQuiet = realIsQuiet
+  await up(incoming(self, '.nuit off', { fromMe: true }))
+  assert.equal(settings.get('quietHours'), '')
+  assert.match(last(), /désactivée/)
+  assert.equal(bot.isQuiet(), false)
+
+  // .vocal : modes, test en note vocale OGG/Opus (ptt), repli texte ; .ecoute on/off
+  assert.equal(settings.get('voiceReply'), 'off')
+  await up(incoming(self, '.vocal', { fromMe: true }))
+  assert.match(last(), /Notes vocales en réponse/)
+  await up(incoming(self, '.vocal on', { fromMe: true }))
+  assert.equal(settings.get('voiceReply'), 'on')
+  await up(incoming(self, '.vocal auto', { fromMe: true }))
+  assert.equal(settings.get('voiceReply'), 'auto')
+  bot.voiceTts = () => ({ synthesize: async () => Buffer.from('PCM16K') })
+  bot.voiceEncode = async (pcm) => Buffer.from(`OGG:${pcm.length}`)
+  await up(incoming(self, '.vocal test', { fromMe: true }))
+  assert.match(last(), /Note vocale de test envoyée/)
+  const note = wa.sent.slice(-3).map((s) => s.content).find((c) => c?.ptt)
+  assert.ok(note, 'note vocale de test envoyée')
+  assert.equal(note.ptt, true)
+  assert.equal(note.mimetype, 'audio/ogg; codecs=opus')
+  assert.equal(note.audio.toString(), 'OGG:6')
+  await up(incoming(self, '.vocal off', { fromMe: true }))
+  assert.equal(settings.get('voiceReply'), 'off')
+  assert.equal(settings.get('voiceNotes'), true)
+  await up(incoming(self, '.ecoute off', { fromMe: true }))
+  assert.equal(settings.get('voiceNotes'), false)
+  await up(incoming(self, '.ecoute on', { fromMe: true }))
+  assert.equal(settings.get('voiceNotes'), true)
 
   await kv.close()
 })

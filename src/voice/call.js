@@ -25,6 +25,38 @@ export const CALL_DEFAULTS = {
   idleMs: 45_000, // raccroche après ce temps sans parole de l'interlocuteur
   greeting: true,
   goodbye: 'Bon, je vais te laisser. Bonne journée, à bientôt !',
+  hangupLine: 'Très bien, au revoir !',
+}
+
+const flatten = (text) =>
+  String(text ?? '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[’']/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+/** Commande vocale « raccroche », « au revoir », « bonne journée »… -> raccrochage demandé pendant l'appel. */
+export function parseHangupCommand(text) {
+  const s = flatten(text)
+  if (!s) return false
+  if (/\b(pas|non|jamais)\b/.test(s)) return false
+  return /^(raccroche|raccrocher|raccroches|raccrochez|raccrochons|raccroche l appel|raccroche moi|tu peux raccrocher|arrete l appel|arrete la communication|coupe l appel|coupe la communication|hang up|au revoir|bonne journee|bonne soiree|bonne nuit|a bientot|a plus|bye|ciao|tchao)( .*)?$/.test(
+    s,
+  )
+}
+
+/** Commande vocale « cherche sur Internet … » / « recherche sur le web … » -> requête ('' si rien n'est précisé), ou null. */
+export function parseVoiceSearch(text) {
+  const raw = String(text ?? '').trim()
+  const m = raw.match(
+    /^(?:cherche|recherche|cherches|recherches|va chercher|vas chercher|regarde)\s+(?:sur\s+(?:internet|le\s+web|le\s+net|google)|en\s+ligne)\b[\s,:;–-]*(.*)$/i,
+  )
+  if (!m) return null
+  const query = m[1].replace(/[.!?…]+$/g, '').trim()
+  return query.length >= 2 ? query : ''
 }
 
 export class CallSession extends EventEmitter {
@@ -39,6 +71,7 @@ export class CallSession extends EventEmitter {
     this.cfg = { ...CALL_DEFAULTS, ...config }
     this.onTranscript = onTranscript
     this.ended = false
+    this.hangingUp = false // raccrochage demandé à voix haute (« raccroche ») : on finit la phrase d'au revoir
     this.generation = 0
     this.generating = false
     this.chain = Promise.resolve()
@@ -205,6 +238,7 @@ export class CallSession extends EventEmitter {
   }
 
   #bargeIn() {
+    if (this.hangingUp) return
     const frames = this.bargeFrames
     this.bargeFrames = []
     this.bargeMs = 0
@@ -225,6 +259,7 @@ export class CallSession extends EventEmitter {
     const pcm = Buffer.concat(this.capture)
     const voicedMs = this.captureVoicedMs
     this.#resetCapture()
+    if (this.hangingUp) return
     if (voicedMs < this.cfg.minUtteranceMs) return
     if (!hasSpeech(pcm, { threshold: this.cfg.threshold, minFrames: 2 })) return
     this.lastActivityAt = Date.now()
@@ -234,6 +269,7 @@ export class CallSession extends EventEmitter {
   // ---------- traitement d'une phrase ----------
 
   #enqueueUtterance(pcm) {
+    if (this.hangingUp || this.ended) return
     const gen = this.generation
     const abort = new AbortController()
     const turn = { endedAt: performance.now(), sttMs: null, llmMs: null, ttsMs: null, firstAudioMs: null, abort }
@@ -278,20 +314,31 @@ export class CallSession extends EventEmitter {
     try {
       this.onTranscript?.('user', text)
     } catch {}
+    // Commande vocale « raccroche » / « au revoir » : l'IA dit au revoir puis raccroche
+    if (parseHangupCommand(text)) return this.#hangupByVoice()
     this.generating = true
     let reply = ''
     let spoken = ''
     const startedAt = performance.now()
     try {
-      reply = await this.dialog.respond(text, {
-        signal: turn.abort.signal,
-        onSentence: (sentence) => {
-          if (this.ended || gen !== this.generation) return
-          if (turn.llmMs == null) turn.llmMs = performance.now() - startedAt
-          spoken += (spoken ? ' ' : '') + sentence
-          this.speech.say(sentence)
-        },
-      })
+      const query = parseVoiceSearch(text)
+      if (query === '') {
+        // « cherche sur Internet » sans rien préciser : on demande quoi chercher
+        reply = 'Que veux-tu que je cherche sur Internet ?'
+        spoken = reply
+        this.speech.say(reply)
+      } else {
+        reply = await this.dialog.respond(text, {
+          signal: turn.abort.signal,
+          search: query || null, // « cherche sur Internet … » : recherche forcée, même si la recherche auto est coupée
+          onSentence: (sentence) => {
+            if (this.ended || gen !== this.generation) return
+            if (turn.llmMs == null) turn.llmMs = performance.now() - startedAt
+            spoken += (spoken ? ' ' : '') + sentence
+            this.speech.say(sentence)
+          },
+        })
+      }
     } finally {
       this.generating = false
     }
@@ -306,6 +353,26 @@ export class CallSession extends EventEmitter {
   }
 
   // ---------- fin d'appel ----------
+
+  /** « Raccroche » / « au revoir » dit à voix haute : l'IA répond au revoir puis raccroche. */
+  async #hangupByVoice() {
+    if (this.hangingUp || this.ended) return
+    this.hangingUp = true
+    this.cfg.idleMs = 0
+    this.lastActivityAt = Date.now()
+    const line = this.cfg.hangupLine
+    try {
+      if (line) {
+        this.speech.say(line)
+        this.emit('transcript', { role: 'assistant', text: line })
+        try {
+          this.onTranscript?.('assistant', line)
+        } catch {}
+        await this.speech.drain()
+      }
+    } catch {}
+    if (!this.ended) this.stop('local')
+  }
 
   #checkIdle() {
     if (this.ended || !this.cfg.idleMs) return

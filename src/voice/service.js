@@ -7,6 +7,7 @@
  */
 import { EventEmitter } from 'node:events'
 import { jidToNumber } from '../utils/phone.js'
+import { isQuietNow } from '../utils/when.js'
 import { PcmPacer } from './audio.js'
 import { canonicalChat, chatIds, isGroupJid, isPnJid, normalizeJid } from '../bot/message.js'
 import { LocalTTS } from './tts.js'
@@ -346,6 +347,11 @@ export class CallService extends EventEmitter {
     const chat = this.#chatFor(jids)
     const ids = [...new Set([...jids, chat, ...chatIds(offer.callerPn || offer.caller, offer.caller)])]
     if (!this.settings.isCallEnabled(ids)) return // .autoaicall off ici : le téléphone sonne normalement
+    // Plage silencieuse / mode nuit (.nuit) : l'IA ne décroche pas, ton téléphone sonne normalement
+    if (isQuietNow(this.settings.get('quietHours'), { timeZone: this.settings.get('timeZone') || this.config?.timeZone || 'Europe/Paris' })) {
+      this.log?.info?.({ chat }, 'Appel entrant ignoré : plage silencieuse (.nuit)')
+      return
+    }
     if (this.#activeCount() >= MAX_CONCURRENT) {
       this.log?.warn?.({ chat }, 'Appel entrant ignoré : trop d’appels IA en cours')
       return

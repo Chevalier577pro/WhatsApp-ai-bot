@@ -51,6 +51,9 @@ export const DEFAULT_SETTINGS = () => ({
   callGreeting: true, // l'IA dit bonjour en décrochant / en appelant
   callBargeIn: true, // on peut couper la parole à l'IA pendant qu'elle parle
   callTranscript: true, // envoie dans « Moi » la transcription complète de chaque appel IA (question + réponse)
+  voiceReply: 'off', // notes vocales en réponse dans les discussions : 'off' | 'auto' (comme toi) | 'on' (toujours)
+  voiceNotes: true, // écoute et transcrit les notes vocales reçues pour que l'IA les comprenne et y réponde
+  quietHours: '', // plage silencieuse (ex : '22h-8h') : ni réponse aux messages ni appels décrochés
 })
 
 export const PUBLIC_AI_HARD_MAX = 60

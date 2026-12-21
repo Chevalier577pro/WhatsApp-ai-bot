@@ -1,6 +1,6 @@
 import { DEFAULT_SETTINGS, PUBLIC_AI_HARD_MAX } from '../settings.js'
 import { createMediaCommands } from './media.js'
-import { WHEN_HELP, parseDurationMinutes, parseWhen } from '../utils/when.js'
+import { WHEN_HELP, parseDurationMinutes, parseQuietRange, parseWhen } from '../utils/when.js'
 import { isGroupJid, isPnJid, normalizeJid } from './message.js'
 import { formatCallDuration } from '../voice/service.js'
 import { normalizeVoice, voiceKey, voiceList, voicePreset } from '../voice/voices.js'
@@ -214,6 +214,85 @@ export function createCommands(bot) {
     )
   }
 
+  // ---------- notes vocales & plage silencieuse ----------
+
+  const VOICE_REPLY_LABEL = {
+    off: 'désactivées ⛔ (réponses en texte)',
+    auto: "automatiques 🔁 (note vocale quand on t'envoie une note vocale)",
+    on: 'toujours ✅ (note vocale si la réponse est courte)',
+  }
+
+  /** .vocal [off/auto/on/test] : réponses en note vocale (voix Piper) dans les discussions. */
+  async function voiceReplyCmd({ t, arg, say }) {
+    const a = String(arg || '').trim().toLowerCase()
+    const mode = settings.get('voiceReply') || 'off'
+    if (a === 'test') {
+      const ok = await bot.sendVoiceNote(t.chat, "Bonjour ! C'est un test de ma voix : je peux maintenant répondre en note vocale.")
+      return say(ok ? '🎙️ Note vocale de test envoyée.' : "❌ Impossible d'envoyer la note vocale (voix Piper ou ffmpeg indisponible).")
+    }
+    if (!a) {
+      return say(
+        [
+          `🎙️ *Notes vocales en réponse* : ${VOICE_REPLY_LABEL[mode] || VOICE_REPLY_LABEL.off}`,
+          '',
+          `- *${P}vocal auto* : je réponds en vocal quand la dernière demande est une note vocale`,
+          `- *${P}vocal on* : je réponds toujours en note vocale (si la réponse dépasse ~900 caractères ou contient un fichier : en texte)`,
+          `- *${P}vocal off* : je réponds toujours en texte`,
+          `- *${P}vocal test* : envoyer un exemple de note vocale`,
+          '',
+          `_La voix est celle des appels (${P}voix), gratuite et sans clé._`,
+        ].join('\n'),
+      )
+    }
+    if (a === 'auto' || a === 'automatique') settings.set('voiceReply', 'auto')
+    else if (a === 'on' || a === 'toujours' || a === 'oui') settings.set('voiceReply', 'on')
+    else if (a === 'off' || a === 'non' || a === 'texte') settings.set('voiceReply', 'off')
+    else return say(`❌ Réponds par *auto*, *on*, *off* ou *test*.`)
+    return say(`🎙️ Notes vocales en réponse : ${VOICE_REPLY_LABEL[settings.get('voiceReply')]}`)
+  }
+
+  /** .ecoute [on/off] : transcrit les notes vocales reçues pour que l'IA les comprenne et y réponde. */
+  async function voiceNotesCmd({ arg, say }) {
+    const a = String(arg || '').trim()
+    const v = parseSwitch(a)
+    if (v === null && a) return say('❌ Réponds par *on* ou *off*.')
+    const next = v === null ? !settings.get('voiceNotes') : v
+    settings.set('voiceNotes', next)
+    return say(
+      next
+        ? `👂 Écoute des notes vocales : *activée ✅*\nLes notes vocales reçues sont transcrites (Groq / Gemini, ou whisper.cpp hors ligne) pour que l'IA les comprenne et y réponde ; la transcription est gardée dans la mémoire de la discussion.\n_*${P}ecoute off* pour désactiver._`
+        : `👂 Écoute des notes vocales : *désactivée ⛔*\nLes notes vocales ne sont plus transcrites : l'IA ne répond qu'aux textes, images et fichiers.\n_*${P}ecoute on* pour réactiver._`,
+    )
+  }
+
+  /** .nuit [plage|off] : plage silencieuse (mode nuit) — ni réponse aux messages ni appel décroché. */
+  async function quietHoursCmd({ arg, say }) {
+    const a = String(arg || '').trim()
+    const cur = settings.get('quietHours') || ''
+    if (!a) {
+      return say(
+        [
+          `🌙 *Plage silencieuse (mode nuit)* : ${cur ? `*${cur}* ✅` : '_désactivée_'}`,
+          '',
+          "Pendant cette plage, l'IA ne répond pas aux messages et ne décroche pas aux appels entrants (ton téléphone sonne normalement). Les messages restent en mémoire.",
+          `👉 *${P}nuit 22h-8h* (ou *22h30-7h*, *23:00 à 6:30*) • *${P}nuit off*`,
+        ].join('\n'),
+      )
+    }
+    if (/^(off|non|stop|aucune|desactiver|désactiver)$/i.test(a)) {
+      settings.set('quietHours', '')
+      return say('🌙 Plage silencieuse désactivée.')
+    }
+    const range = parseQuietRange(a)
+    if (!range) {
+      return say(`❌ Plage horaire incomprise : *${a}*.\nExemples : *${P}nuit 22h-8h*, *${P}nuit 23:30 à 7h*, *${P}nuit off*.`)
+    }
+    settings.set('quietHours', range.label)
+    return say(
+      `🌙 Plage silencieuse : *${range.label}* ✅${bot.isQuiet() ? '\n_En ce moment : active (mode nuit en cours)._' : ''}\nPendant cette plage : aucune réponse aux messages, aucun appel décroché.`,
+    )
+  }
+
   // Modèles rapides conseillés pour les appels (gratuits, réponse vocale en ~1 s) — préfixe = fournisseur
   const CALL_MODELS = ['zai/glm-4.7-flash', 'zai/glm-4.5-flash', 'gemini/gemini-3.5-flash-lite', 'groq/openai/gpt-oss-20b']
 
@@ -275,15 +354,52 @@ export function createCommands(bot) {
       )
     }
     if (/^(aide|help|\?)$/i.test(a)) {
-      return say(`📞 *${P}aicall* : l'IA passe un vrai appel WhatsApp et parle à la voix.\n- *${P}aicall* dans une discussion avec un contact : appelle ce contact.\n- *${P}aicall +33612345678* (ou un nom de contact connu) : appelle ce numéro, où que tu sois.\n- *${P}aicall statut* : appels en cours.\n- *${P}aicall stop* : raccroche.\nVoix : *${P}voix* • Réponse auto aux appels entrants : *${P}autoaicall*`)
+      return say(`📞 *${P}aicall* : l'IA passe un vrai appel WhatsApp et parle à la voix.\n- *${P}aicall* dans une discussion avec un contact : appelle ce contact.\n- *${P}aicall +33612345678* (ou un nom de contact connu) : appelle ce numéro, où que tu sois.\n- *${P}aicall +33612345678 à 18h* (ou *demain 9h*, *dans 2h*) : programme l'appel.\n- *${P}aicall statut* : appels en cours.\n- *${P}aicall stop* : raccroche.\nVoix : *${P}voix* • Réponse auto aux appels entrants : *${P}autoaicall*`)
     }
     if (!bot.calls) return say("❌ Service d'appels indisponible.")
-    if (!bot.calls.ready) {
-      return say("❌ Les appels WhatsApp ne sont pas disponibles pour l'instant (bot non connecté ou service en cours de démarrage).")
+
+    // Appel programmé : « .aicall +33612345678 à 18h », « .aicall à demain 9h » (dans une discussion avec le contact)
+    const tz = bot.config?.timeZone || 'Europe/Paris'
+    let when = null
+    let destArg = a
+    const isWhen = (text) => {
+      const w = parseWhen(text, { tz })
+      return w?.at ? w : null
+    }
+    if (a && !/^(stop|statut|etat|état|en-cours|aide|help|\?)$/i.test(a)) {
+      const startsWithTime = /^(dans\s|demain\b|aujourd|ce soir|ce matin|cet après-midi|cet apres-midi|midi\b|minuit\b|lundi\b|mardi\b|mercredi\b|jeudi\b|vendredi\b|samedi\b|dimanche\b|\d{1,2}\s*(?:h|:))/i
+      if (startsWithTime.test(a)) {
+        const w = isWhen(a)
+        if (w) {
+          when = w
+          destArg = ''
+        }
+      }
+      if (!when) {
+        const lead = a.match(/^(?:à|a|le|pour)\s+(.+)$/i)
+        const w = lead ? isWhen(lead[1]) : null
+        if (w) {
+          when = w
+          destArg = ''
+        }
+      }
+      if (!when) {
+        const words = a.split(/\s+/)
+        for (let i = 1; i < words.length; i++) {
+          const left = words.slice(0, i).join(' ')
+          if (/^(dans|à|a|le|pour|demain|ce|cet|aujourd'hui|aujourd’hui)$/i.test(left)) continue
+          const w = isWhen(words.slice(i).join(' '))
+          if (w) {
+            when = w
+            destArg = left
+            break
+          }
+        }
+      }
     }
 
     let dest = null
-    if (!a) {
+    if (!destArg) {
       if (t.self) {
         return say(`📞 Depuis « Moi », précise qui appeler : *${P}aicall +33612345678* (ou le nom d'un contact connu).\nDans une discussion avec un contact, *${P}aicall* tout court l'appelle directement.`)
       }
@@ -298,7 +414,7 @@ export function createCommands(bot) {
       dest = { jid: target, label: bot.label(t.chat) }
     } else {
       try {
-        dest = await bot.agent.resolveRecipient(a, { here: t.chat })
+        dest = await bot.agent.resolveRecipient(destArg, { here: t.chat })
       } catch (err) {
         return say(`❌ ${err?.message || err}`)
       }
@@ -312,6 +428,27 @@ export function createCommands(bot) {
       return say(`❌ Tu ne peux pas t'appeler toi-même : donne le numéro d'un contact (ex : *${P}aicall +33612345678*).`)
     }
     const label = dest.label && dest.label !== 'cette discussion' ? dest.label : bot.label(target)
+    if (when) {
+      let job
+      try {
+        job = bot.scheduler.add({
+          type: 'call',
+          chat: target,
+          body: 'Appel IA',
+          at: when.at,
+          perm: 'owner',
+          origin: t.chat,
+          by: bot.ownerName(),
+          name: label,
+        })
+      } catch (err) {
+        return say(`❌ Programmation impossible : ${err?.message || err}`)
+      }
+      return say(bot.agent.confirmation(job, label))
+    }
+    if (!bot.calls.ready) {
+      return say("❌ Les appels WhatsApp ne sont pas disponibles pour l'instant (bot non connecté ou service en cours de démarrage).")
+    }
     const voice = voicePreset(settings.get('voice'))
     await say(
       `📞 *Appel IA* vers ${label}…\n_Préparation de la voix ${voice.emoji} ${voice.label} (le tout premier appel télécharge la voix et l'écoute : jusqu'à 1-2 min). Décroche et parle normalement, tu peux couper la parole à l'IA._`,
@@ -953,6 +1090,9 @@ export function createCommands(bot) {
         `- Modèle des appels vocaux : ${s.callModel ? `\`${s.callModel}\`` : 'comme le chat'} (${P}modelappel)`,
         `- Appels IA : ${bot.calls?.ready ? 'prêts ✅' : 'indisponibles ⚠️'} • ${P}autoaicall dans une discussion, ${P}aicall pour appeler`,
         `- Transcription des appels dans « Moi » : ${s.callTranscript ? 'oui' : 'non'} (${P}transcription)`,
+        `- Notes vocales en réponse : ${{ off: 'non', auto: 'auto (quand on t\'envoie une note vocale)', on: 'oui' }[s.voiceReply] || 'non'} (${P}vocal)`,
+        `- Écoute des notes vocales reçues : ${s.voiceNotes !== false ? 'oui' : 'non'} (${P}ecoute)`,
+        `- Plage silencieuse (mode nuit) : ${s.quietHours || 'non'} (${P}nuit)`,
         `- Préfixe des commandes : ${P}`,
       ].join('\n'),
     )
@@ -989,21 +1129,21 @@ export function createCommands(bot) {
     { cat: 'outils', cmd: 'choix', args: '<a ou b ou c>', short: 'choisit au hasard pour toi', detail: 'Donne plusieurs options séparées par « ou » ou des virgules : le bot choisit.', examples: ['choix pizza ou tacos', 'choix film, série, jeu'] },
     { cat: 'outils', cmd: 'citation', args: '', short: 'une citation au hasard', detail: 'Envoie une citation inspirante au hasard.', examples: ['citation'] },
     { cat: 'outils', cmd: 'heure', args: '', short: 'date et heure actuelles', detail: 'Date et heure dans ton fuseau (TIME_ZONE).', examples: ['heure'] },
-    { cat: 'ia', cmd: 'ai', args: '[on/off]', short: "l'assistant IA répond aux messages reçus ici", detail: "L'assistant IA répond aux messages reçus dans cette discussion, en se présentant comme ton assistant. Dans « Moi », c'est ton IA privée.", examples: ['ai', 'ai off'] },
+    { cat: 'ia', cmd: 'ai', args: '[on/off]', short: "l'IA répond aux messages reçus ici", detail: "L'assistant IA répond aux messages reçus dans cette discussion, en se présentant comme ton assistant. Dans « Moi », c'est ton IA privée.", examples: ['ai', 'ai off'] },
     { cat: 'ia', cmd: 'meai', args: '[on/off]', short: "l'IA répond à ta place, avec ton style", detail: "L'IA répond comme toi, en imitant ton style. Si tu réponds toi-même avant elle, elle se tait. Remplace .ai dans cette discussion.", examples: ['meai', 'meai off'] },
-    { cat: 'ia', cmd: 'publicai', args: '[on/off/durée max]', short: 'tes contacts peuvent écrire .ai pour activer l\'IA (max 1 h)', detail: "Si c'est activé, quelqu'un qui t'écrit .ai dans une discussion où l'IA est coupée peut l'activer lui-même pour la durée qu'il choisit (10 min, 30 min, 1h…) : jamais plus de 60 minutes. Il peut l'arrêter avec .ai off. Tu peux régler la durée maximale (en minutes).", examples: ['publicai on', 'publicai 30', 'publicai off'] },
-    { cat: 'ia', cmd: 'aai', args: '[on/off]', short: "l'IA te répond aussi à toi ici", detail: "L'IA répond aussi à TES messages dans cette discussion (privée ou groupe), en les citant. Il faut d'abord .ai ou .meai.", examples: ['aai', 'aai off'] },
+    { cat: 'ia', cmd: 'publicai', args: '[on/off/durée max]', short: "un contact peut écrire .ai (1 h max)", detail: "Si c'est activé, quelqu'un qui t'écrit .ai dans une discussion où l'IA est coupée peut l'activer lui-même pour la durée qu'il choisit (10 min, 30 min, 1h…) : jamais plus de 60 minutes. Il peut l'arrêter avec .ai off. Tu peux régler la durée maximale (en minutes).", examples: ['publicai on', 'publicai 30', 'publicai off'] },
+    { cat: 'ia', cmd: 'aai', args: '[on/off]', short: "l'IA te répond aussi ici", detail: "L'IA répond aussi à TES messages dans cette discussion (privée ou groupe), en les citant. Il faut d'abord .ai ou .meai.", examples: ['aai', 'aai off'] },
     { cat: 'ia', cmd: 'stop', short: "coupe l'IA dans cette discussion", detail: 'Désactive .ai, .meai, .aai et .autoaicall dans cette discussion (et raccroche un appel IA en cours ici).' },
     { cat: 'ia', cmd: 'stopall', short: "coupe l'IA partout", detail: "Désactive l'IA dans toutes les discussions (et raccroche tous les appels IA)." },
     { cat: 'ia', cmd: 'actifs', short: "discussions où l'IA est active" },
-    { cat: 'ia', cmd: 'ask', args: '<question>', short: 'question directe, réponse dans la discussion', detail: "L'IA répond à ta question directement dans cette discussion (visible par tous). Elle peut aussi envoyer un fichier.", examples: ['ask résume la Révolution française', 'ask fais-moi un CV en page html'] },
+    { cat: 'ia', cmd: 'ask', args: '<question>', short: 'question directe, réponse ici', detail: "L'IA répond à ta question directement dans cette discussion (visible par tous). Elle peut aussi envoyer un fichier.", examples: ['ask résume la Révolution française', 'ask fais-moi un CV en page html'] },
     { cat: 'ia', cmd: 'web', args: '[question]', short: 'recherche Internet gratuite', detail: "L'IA cherche sur Internet (gratuit, sans clé) pour les infos récentes : actualité, météo, score, prix, horaire… Avec tous les modèles (NVIDIA compris) et pendant les appels. *web on/off* active ou coupe, *web <question>* cherche tout de suite avec les sources.", examples: ['web météo Paris demain', 'web off'] },
     { cat: 'ia', cmd: 'reset', args: '[tout]', short: 'efface la mémoire de cette discussion', detail: "L'IA oublie la conversation ici ; *tout* : dans toutes les discussions.", examples: ['reset', 'reset tout'] },
     {
       cat: 'appels',
       cmd: 'autoaicall',
       args: '[on/off]',
-      short: "l'IA répond à tes appels entrants ici",
+      short: "l'IA répond aux appels entrants ici",
       detail:
         "Vrai appel WhatsApp (pas de lien) : quand ce contact t'appelle, l'IA décroche à ta place et parle avec la voix choisie (Piper, gratuite). À activer dans la discussion privée du contact. Le bot doit rester en ligne pendant l'appel (max 20 min) ; ton téléphone ne sonne plus quand l'IA décroche. Le bot te résume l'appel et sa transcription dans « Moi » (désactivable avec .transcription off). L'interlocuteur peut couper la parole à l'IA.",
       examples: ['autoaicall', 'autoaicall off'],
@@ -1011,11 +1151,11 @@ export function createCommands(bot) {
     {
       cat: 'appels',
       cmd: 'aicall',
-      args: '[numéro|nom|stop]',
-      short: "appelle et l'IA parle à la voix",
+      args: '[numéro|nom|stop|quand]',
+      short: 'appelle à la voix (ou programme un appel)',
       detail:
-        "L'IA appelle et parle à la voix (voix choisie avec .voix, réponse instantanée, elle comprend la conversation et se tait si on lui coupe la parole).\n• Dans une discussion avec un contact : *.aicall* tout court l'appelle.\n• Depuis « Moi » (ou partout) : *.aicall +33612345678* ou le nom d'un contact connu.\n• *.aicall statut* : appels en cours • *.aicall stop* : raccrocher.\nLa personne appelée doit décrocher sur son téléphone (max 45 s). Le tout premier appel télécharge la voix et l'écoute (1-2 min). À la fin, le bot t'envoie le résumé et la transcription dans « Moi » (.transcription off pour couper).",
-      examples: ['aicall', 'aicall +33612345678', 'aicall stop'],
+        "L'IA appelle et parle à la voix (voix choisie avec .voix, réponse instantanée, elle comprend la conversation et se tait si on lui coupe la parole).\n• Dans une discussion avec un contact : *.aicall* tout court l'appelle.\n• Depuis « Moi » (ou partout) : *.aicall +33612345678* ou le nom d'un contact connu.\n• Appel programmé : *.aicall +33612345678 à 18h* (ou *demain 9h*, *dans 2h*) ; dans la discussion du contact, *.aicall à 18h* suffit.\n• *.aicall statut* : appels en cours • *.aicall stop* : raccrocher.\nPendant l'appel, dis à voix haute « cherche sur Internet… » pour une recherche, ou « raccroche » pour terminer.\nLa personne appelée doit décrocher sur son téléphone (max 45 s). Le tout premier appel télécharge la voix et l'écoute (1-2 min). À la fin, le bot t'envoie le résumé et la transcription dans « Moi » (.transcription off pour couper).",
+      examples: ['aicall', 'aicall +33612345678', 'aicall +33612345678 à 18h', 'aicall stop'],
     },
     {
       cat: 'appels',
@@ -1036,10 +1176,37 @@ export function createCommands(bot) {
       examples: ['transcription', 'transcription off', 'transcription on'],
     },
     {
+      cat: 'ia',
+      cmd: 'vocal',
+      args: '[off/auto/on/test]',
+      short: 'réponses en note vocale',
+      detail:
+        "L'IA répond par une vraie note vocale WhatsApp (voix Piper gratuite, la même que celle des appels : .voix pour la choisir). *vocal auto* : note vocale quand la dernière demande est une note vocale ; *vocal on* : toujours en vocal (si la réponse dépasse ~900 caractères ou contient un fichier, elle part en texte) ; *vocal off* : toujours en texte. *vocal test* envoie un exemple.",
+      examples: ['vocal auto', 'vocal on', 'vocal test', 'vocal off'],
+    },
+    {
+      cat: 'ia',
+      cmd: 'ecoute',
+      args: '[on/off]',
+      short: 'transcrit les notes vocales',
+      detail:
+        "Les notes vocales reçues (dans une discussion où l'IA est active) sont transcrites automatiquement — Groq Whisper, sinon Gemini, sinon whisper.cpp hors ligne — pour que l'IA les comprenne et y réponde. La transcription remplace la note vocale dans la mémoire de la discussion. *ecoute off* coupe l'écoute.",
+      examples: ['ecoute', 'ecoute off', 'ecoute on'],
+    },
+    {
+      cat: 'reglages',
+      cmd: 'nuit',
+      args: '[plage|off]',
+      short: 'plage silencieuse (mode nuit)',
+      detail:
+        "Pendant la plage horaire indiquée (heure locale, ex. *22h-8h*, *23h30-7h*, *minuit-8h*), l'IA ne répond plus aux messages et ne décroche plus aux appels entrants : ton téléphone sonne normalement. Les messages restent en mémoire. *nuit off* désactive la plage.",
+      examples: ['nuit 22h-8h', 'nuit 23h30-7h', 'nuit off'],
+    },
+    {
       cat: 'appels',
       cmd: 'modelappel',
       args: '[modèle|auto]',
-      short: 'modèle rapide utilisé au téléphone',
+      short: 'modèle rapide des appels',
       detail:
         "Pendant les appels, l'IA utilise un modèle rapide à part (réponses courtes et immédiates) pour ne pas faire attendre l'interlocuteur. Tape .modelappel pour voir le modèle actuel et les modèles conseillés, .modelappel <nom> pour le changer, .modelappel auto pour reprendre le modèle du chat. Si le modèle choisi n'est pas accessible, l'appel bascule tout seul sur le modèle habituel.",
       examples: ['modelappel', 'modelappel zai/glm-4.7-flash', 'modelappel gemini/gemini-3.5-flash-lite', 'modelappel auto'],
@@ -1052,32 +1219,32 @@ export function createCommands(bot) {
     { cat: 'modele', cmd: 'generation', args: '[on/off]', short: "génère images et vidéos", detail: "Demande « génère-moi une vidéo de… » ou « dessine-moi… » : l'IA par défaut comprend, rédige le prompt, puis l'IA de génération (NVIDIA Cosmos3 Nano) envoie l'image ou la vidéo. Pour comprendre un audio / une vidéo / une image reçue, il suffit de poser la question : l'IA par défaut passe le prompt à l'IA de compréhension (Nemotron 3 Nano Omni) qui répond.", examples: ['generation off', 'generation on'] },
     { cat: 'modele', cmd: 'test', args: '[question]', short: "tester l'IA et son temps de réponse", examples: ['test', 'test Combien font 17 × 23 ?'] },
     { cat: 'perso', cmd: 'perso', args: '<texte>', short: "personnalité de l'IA", examples: ['perso sarcastique mais bienveillant', 'perso reset'] },
-    { cat: 'perso', cmd: 'prompt', args: '<texte>', short: "consignes perso (qui tu es, ta façon d'écrire…)", examples: ['prompt Je suis étudiant à Lyon, tutoie tout le monde', 'prompt reset'] },
+    { cat: 'perso', cmd: 'prompt', args: '<texte>', short: "consignes perso (style, identité…)", examples: ['prompt Je suis étudiant à Lyon, tutoie tout le monde', 'prompt reset'] },
     { cat: 'perso', cmd: 'owner', args: '<prénom>', short: "ton prénom, utilisé par l'IA", examples: ['owner Alex'] },
     { cat: 'perso', cmd: 'nom', args: '<nom>', short: 'nom du bot', examples: ['nom Nova'] },
     { cat: 'reglages', cmd: 'temp', args: '<0-2>', short: 'créativité des réponses', detail: '0 = précis et constant • 0.7 = équilibré • 1.2+ = très créatif.', examples: ['temp 0.7'] },
     { cat: 'reglages', cmd: 'tokens', args: '<64-8192 ou illimite>', short: 'longueur max des réponses', detail: "1 token ≈ 0,75 mot. *illimite* (ou 0) : plus de limite, le modèle s'arrête à sa propre limite et les longues réponses arrivent en plusieurs messages. Augmente-la pour les gros fichiers.", examples: ['tokens 2048', 'tokens illimite'] },
     { cat: 'reglages', cmd: 'memoire', args: '<2-500>', short: 'messages retenus par discussion', examples: ['memoire 30'] },
     { cat: 'reglages', cmd: 'delai', args: '<0-120>', short: "secondes d'attente avant de répondre", detail: "J'attends ce délai pour regrouper les messages envoyés à la suite.", examples: ['delai 5'] },
-    { cat: 'reglages', cmd: 'groupes', args: 'tout/mention', short: 'en groupe : répondre à tout, ou seulement si on te mentionne', examples: ['groupes mention'] },
+    { cat: 'reglages', cmd: 'groupes', args: 'tout/mention', short: 'en groupe : tout, ou si mentionné', examples: ['groupes mention'] },
     { cat: 'reglages', cmd: 'discret', args: '[on/off]', short: 'efface tes commandes et répond dans « Moi »' },
-    { cat: 'reglages', cmd: 'fichiers', args: '[on/off]', short: "l'IA lit les fichiers reçus (PDF, Word, texte…)", detail: "L'IA lit le contenu des fichiers reçus : PDF, Word, Excel, PowerPoint, .txt, .md, .env, .json, code, archives .zip… (et regarde les images). Plusieurs fichiers à la suite sont lus ensemble.", examples: ['fichiers off'] },
-    { cat: 'reglages', cmd: 'progpublic', args: '[on/off]', short: 'tes contacts peuvent utiliser .program / .programai' },
-    { cat: 'reglages', cmd: 'signature', args: '[on/off]', short: "signe les réponses de l'assistant" },
+    { cat: 'reglages', cmd: 'fichiers', args: '[on/off]', short: "l'IA lit les fichiers reçus", detail: "L'IA lit le contenu des fichiers reçus : PDF, Word, Excel, PowerPoint, .txt, .md, .env, .json, code, archives .zip… (et regarde les images). Plusieurs fichiers à la suite sont lus ensemble.", examples: ['fichiers off'] },
+    { cat: 'reglages', cmd: 'progpublic', args: '[on/off]', short: 'contacts : .program / .programai' },
+    { cat: 'reglages', cmd: 'signature', args: '[on/off]', short: "signe les réponses" },
     { cat: 'reglages', cmd: 'reglages', short: 'voir tous les réglages' },
     { cat: 'reglages', cmd: 'reinit', short: 'remettre les réglages par défaut', detail: 'Les discussions actives sont conservées.' },
-    { cat: 'media', cmd: 'song', args: '<titre ou lien>', short: 'musique : 1 MP3 • 2 audio WhatsApp • 3 les deux', detail: 'Envoie la miniature, puis réponds :\n*1* → MP3 (fichier, avec pochette et titre)\n*2* → audio WhatsApp (lecteur dans la discussion)\n*3* → *les 2 en même temps* (MP3 + audio WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, SoundCloud…). Tes contacts peuvent aussi l’utiliser.', examples: ['song bababoy', 'song https://youtu.be/xxxxxxxxxxx'] },
-    { cat: 'media', cmd: 'video', args: '<titre ou lien>', short: 'vidéo : 1 MP4 • 2 vidéo WhatsApp • 3 les deux', detail: 'Envoie la miniature, puis réponds :\n*1* → MP4 (fichier)\n*2* → vidéo WhatsApp (lecture directe, 480p max)\n*3* → *les 2 en même temps* (MP4 + vidéo WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, Instagram…). Tes contacts peuvent aussi l’utiliser.', examples: ['video daft punk around the world', 'video https://youtu.be/xxxxxxxxxxx'] },
-    { cat: 'media', cmd: 'ytcookies', args: '[test/reset]', short: 'compte YouTube (cookies) pour .song/.video', detail: "Si YouTube bloque le serveur (« confirme que tu n'es pas un robot »), connecte ton compte : envoie un *cookies.txt* ici avec la légende .ytcookies (exporté depuis une fenêtre privée). Les cookies sont ensuite renouvelés et sauvegardés automatiquement, testés toutes les 12 h, et tu es prévenu s'ils expirent. *test* vérifie, *reset* déconnecte.", examples: ['ytcookies', 'ytcookies test', 'ytcookies reset'] },
+    { cat: 'media', cmd: 'song', args: '<titre ou lien>', short: 'musique : MP3 ou audio WhatsApp', detail: 'Envoie la miniature, puis réponds :\n*1* → MP3 (fichier, avec pochette et titre)\n*2* → audio WhatsApp (lecteur dans la discussion)\n*3* → *les 2 en même temps* (MP3 + audio WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, SoundCloud…). Tes contacts peuvent aussi l’utiliser.', examples: ['song bababoy', 'song https://youtu.be/xxxxxxxxxxx'] },
+    { cat: 'media', cmd: 'video', args: '<titre ou lien>', short: 'vidéo : MP4 ou vidéo WhatsApp', detail: 'Envoie la miniature, puis réponds :\n*1* → MP4 (fichier)\n*2* → vidéo WhatsApp (lecture directe, 480p max)\n*3* → *les 2 en même temps* (MP4 + vidéo WhatsApp, téléchargés une seule fois)\n*0* annule. Tu peux répondre en citant la miniature. Marche aussi avec un lien (YouTube, TikTok, Instagram…). Tes contacts peuvent aussi l’utiliser.', examples: ['video daft punk around the world', 'video https://youtu.be/xxxxxxxxxxx'] },
+    { cat: 'media', cmd: 'ytcookies', args: '[test/reset]', short: 'compte YouTube pour .song/.video', detail: "Si YouTube bloque le serveur (« confirme que tu n'es pas un robot »), connecte ton compte : envoie un *cookies.txt* ici avec la légende .ytcookies (exporté depuis une fenêtre privée). Les cookies sont ensuite renouvelés et sauvegardés automatiquement, testés toutes les 12 h, et tu es prévenu s'ils expirent. *test* vérifie, *reset* déconnecte.", examples: ['ytcookies', 'ytcookies test', 'ytcookies reset'] },
     { cat: 'prog', cmd: 'program', args: '[numéro]', short: 'programmer un message à une heure précise', detail: "Le bot te demande le message, puis l'heure (ex : 16h30, demain 9h, dans 2h, vendredi 18h, 25/12 à 10h). Il l'envoie tout seul à l'heure dite, dans la discussion. Toi seul peux ajouter un numéro pour écrire à quelqu'un d'autre.", examples: ['program', 'program +33612345678'] },
-    { cat: 'prog', cmd: 'programai', args: '[numéro]', short: "programmer une réponse de l'IA à une heure précise", detail: "Comme .program, mais tu donnes une consigne ou une demande : à l'heure dite, l'IA rédige elle-même sa réponse (ou lance une commande) et l'envoie.", examples: ['programai', 'programai +33612345678'] },
-    { cat: 'prog', cmd: 'programs', short: 'voir les programmations en attente' },
+    { cat: 'prog', cmd: 'programai', args: '[numéro]', short: "programmer une réponse de l'IA", detail: "Comme .program, mais tu donnes une consigne ou une demande : à l'heure dite, l'IA rédige elle-même sa réponse (ou lance une commande) et l'envoie.", examples: ['programai', 'programai +33612345678'] },
+    { cat: 'prog', cmd: 'programs', short: 'programmations en attente' },
     { cat: 'prog', cmd: 'unprogram', args: '<n° ou all>', short: 'annuler une programmation', examples: ['unprogram a1b2', 'unprogram all'] },
     { cat: 'compte', cmd: 'statut', short: 'état du bot' },
-    { cat: 'compte', cmd: 'session', short: 'recevoir ton SESSION_ID dans « Moi »', detail: 'Garde-le secret : il donne accès à ton WhatsApp.' },
+    { cat: 'compte', cmd: 'session', short: 'ton SESSION_ID dans « Moi »', detail: 'Garde-le secret : il donne accès à ton WhatsApp.' },
     { cat: 'compte', cmd: 'ping', short: 'vérifier que le bot répond' },
-    { cat: 'compte', cmd: 'menu', short: 'menu numéroté (tout régler avec des numéros)' },
-    { cat: 'compte', cmd: 'help', args: '[commande]', short: "cette aide, ou le détail d'une commande", examples: ['help', 'help tokens'] },
+    { cat: 'compte', cmd: 'menu', short: 'menu numéroté (tout régler)' },
+    { cat: 'compte', cmd: 'help', args: '[commande]', short: "aide, ou détail d'une commande", examples: ['help', 'help tokens'] },
   ]
   const usage = (h) => `*${P}${h.cmd}*${h.args ? ` ${h.args}` : ''}`
 
@@ -1342,6 +1509,34 @@ export function createCommands(bot) {
         },
       ],
     ],
+    [
+      '🎙️ Notes vocales & nuit',
+      [
+        {
+          icon: '🎙️',
+          label: 'Notes vocales en réponse',
+          value: () => ({ off: '_non_', auto: '_auto_', on: '_oui_' }[settings.get('voiceReply')] || '_non_'),
+          run: (a) =>
+            askFor(
+              a,
+              'vocal',
+              `🎙️ Notes vocales en réponse : *${{ off: 'non', auto: 'automatique', on: 'toujours' }[settings.get('voiceReply')] || 'non'}*\n\n*1.* Toujours (réponses courtes en vocal)\n*2.* Automatique (quand on t'envoie une note vocale)\n*3.* Jamais (texte)`,
+            ),
+        },
+        { icon: '👂', label: 'Écouter les notes vocales reçues', value: () => yes(settings.get('voiceNotes')), run: voiceNotesCmd },
+        {
+          icon: '🌙',
+          label: 'Plage silencieuse (mode nuit)',
+          value: () => (settings.get('quietHours') ? `_${settings.get('quietHours')}_` : '_non_'),
+          run: (a) =>
+            askFor(
+              a,
+              'nuit',
+              `🌙 Plage silencieuse actuelle : ${settings.get('quietHours') ? `*${settings.get('quietHours')}*` : '_désactivée_'}\n\nEnvoie la plage horaire (ex : *22h-8h*, *23h30-7h*, *minuit-8h*) ou *off*.`,
+            ),
+        },
+      ],
+    ],
   ]
   const MENU_ITEMS = MENU_SECTIONS.flatMap(([, items]) => items)
   const MENU = [...MENU_ITEMS.map((it, i) => [i + 1, it.icon, it.label]), [0, '❌', 'Fermer le menu']]
@@ -1379,6 +1574,23 @@ export function createCommands(bot) {
   const STEPS = {
     ...mediaCmds.STEPS,
     voix: voiceCmd,
+    async vocal(a) {
+      const choice = { 1: 'on', 2: 'auto', 3: 'off' }[a.arg.trim()]
+      if (!choice) {
+        bot.setPending(a.menuChat, { ...a.pending })
+        return a.say('❌ Réponds *1*, *2* ou *3* (*0* pour revenir au menu).')
+      }
+      return voiceReplyCmd({ ...a, arg: choice })
+    },
+    async nuit(a) {
+      const input = a.arg.trim()
+      const range = /^(off|non|aucune|desactiver|désactiver)$/i.test(input) ? { label: '' } : parseQuietRange(input)
+      if (!range) {
+        bot.setPending(a.menuChat, { ...a.pending })
+        return a.say('❌ Plage incomprise. Exemples : *22h-8h*, *23h30-7h*, *off* (*0* pour revenir au menu).')
+      }
+      return quietHoursCmd({ ...a, arg: range.label || 'off' })
+    },
     tempai: (a) => {
       const minutes = parseDurationMinutes(a.arg)
       if (!minutes) {
@@ -1626,6 +1838,16 @@ export function createCommands(bot) {
     transcript: callTranscriptCmd,
     transcripts: callTranscriptCmd,
     transcrire: callTranscriptCmd,
+    vocal: voiceReplyCmd,
+    vocaux: voiceReplyCmd,
+    notevocale: voiceReplyCmd,
+    notesvocales: voiceReplyCmd,
+    ecoute: voiceNotesCmd,
+    'écoute': voiceNotesCmd,
+    ecouter: voiceNotesCmd,
+    nuit: quietHoursCmd,
+    plage: quietHoursCmd,
+    silencieux: quietHoursCmd,
     modelappel: modelCallCmd,
     modelappels: modelCallCmd,
     modeleappel: modelCallCmd,
